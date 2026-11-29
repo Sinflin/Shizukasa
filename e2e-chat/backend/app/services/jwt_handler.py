@@ -1,34 +1,58 @@
+from __future__ import annotations
+
+import uuid
 from datetime import datetime, timedelta, timezone
-#timedelta is use to set the expiration the time of the token
-from jose import jwt, JWTError
-#jose is a library that provides functions for encoding and decoding JSON Web Tokens (JWTs). 
-# It is used to create and verify JWT tokens in this code.
+
+from jose import JWTError, jwt
+
 from app.config import settings
 
-def _create_token(phone_number: str, expires_delta: timedelta, token_type: str) -> str:
+
+def _create_token(phone_number: str, expires_delta: timedelta, token_type: str) -> tuple[str, str, datetime]:
+    now = datetime.now(timezone.utc)
+    exp = now + expires_delta
+    jti = str(uuid.uuid4())
     payload = {
         "sub": phone_number,
         "type": token_type,
-        "exp": datetime.now(timezone.utc) + expires_delta
+        "jti": jti,
+        "iat": int(now.timestamp()),
+        "exp": exp,
     }
-    return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)
+    token = jwt.encode(payload, settings.secret_key, algorithm="HS256")
+    return token, jti, exp
 
-#_create_token is a private function that creates a JWT token with the given phone number, expiration time, and token type.
-# It uses the jose library to encode the payload into a JWT token using the secret key and algorithm specified in the settings.
 
 def create_access_token(phone_number: str) -> str:
-    return _create_token(phone_number, timedelta(minutes= settings.access_token_expire_minutes), "access")
+    token, _, _ = _create_token(phone_number, timedelta(minutes=settings.access_token_expire_minutes), "access")
+    return token
+
 
 def create_refresh_token(phone_number: str) -> str:
-    return _create_token(phone_number, timedelta(days= settings.refresh_token_expire_days), "refresh")
+    token, _, _ = _create_token(phone_number, timedelta(days=settings.refresh_token_expire_days), "refresh")
+    return token
+
+
+def create_refresh_token_with_meta(phone_number: str) -> tuple[str, str, datetime]:
+    return _create_token(phone_number, timedelta(days=settings.refresh_token_expire_days), "refresh")
+
+
+def decode_token_claims(token: str, expected_type: str) -> dict:
+    # Pin HS256 to prevent alg=none or key-confusion attacks.
+    payload = jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=["HS256"],
+        options={"require_exp": True, "require_iat": True, "require_jti": True},
+    )
+    if payload.get("type") != expected_type:
+        raise JWTError(f"expected {expected_type} token")
+    sub = payload.get("sub")
+    jti = payload.get("jti")
+    if not isinstance(sub, str) or not sub or not isinstance(jti, str) or not jti:
+        raise JWTError("missing required claims")
+    return payload
+
 
 def decode_token(token: str, expected_type: str) -> str:
-    '''Returns the phone number if the token is valid, otherwise raises an exception.'''
-    payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
-    if payload.get("type") != expected_type:
-        raise JWTError(f"expected {expected_type} token, got {payload.get('type')}")
-    return payload["sub"]
-#decode_token is a function that decodes a JWT token and returns the phone number if the token is valid.
-# It uses the jose library to decode the token using the secret key and algorithm specified in the settings. 
-# It also checks if the token type matches the expected type and raises a JWTError if it does not.
-
+    return decode_token_claims(token, expected_type)["sub"]

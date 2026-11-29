@@ -22,6 +22,9 @@ export async function requestOtp(phoneNumber) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ phone_number: phoneNumber }),
   });
+  if (res.status === 429) {
+    throw new Error("Too many requests — try again later");
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to request OTP");
@@ -35,6 +38,9 @@ export async function verifyOtp(phoneNumber, otp) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ phone_number: phoneNumber, otp }),
   });
+  if (res.status === 429) {
+    throw new Error("Too many requests — try again later");
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Invalid or expired OTP");
@@ -63,6 +69,22 @@ export async function refreshAccessToken() {
   const tokens = await res.json();
   storeTokens(tokens);
   return tokens;
+}
+
+export async function logout() {
+  const refreshToken = sessionStorage.getItem("shizukasa_refresh_token");
+  if (refreshToken) {
+    try {
+      await fetch(`${apiBase()}/auth/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+    } catch {
+      // Clear local session even if network revocation fails.
+    }
+  }
+  clearSession();
 }
 
 // ─── Token storage ───────────────────────────────────────────

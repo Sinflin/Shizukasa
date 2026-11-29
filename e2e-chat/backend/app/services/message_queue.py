@@ -1,15 +1,21 @@
-#I am trusting ai for this lol
-from datetime import datetime, timedelta, timezone
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from __future__ import annotations
 
-from app.database import SessionLocal
+import logging
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+import app.database as database
+from app.logging_config import phone_hash
+from app.models.message import PendingReceipt, QueuedMessage
 from app.models.user import User
-from app.models.message import QueuedMessage, PendingReceipt
 
 TTL = timedelta(days=30)
 MAX_QUEUE_PER_RECIPIENT = 1000
 MAX_PAYLOAD_CHARS = 8192
+
+log = logging.getLogger("chat")
 
 
 class QueueError(Exception):
@@ -18,41 +24,59 @@ class QueueError(Exception):
         self.code = code
 
 
-def _now():
+def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def enqueue(sender: str, recipient: str, msg_id: str, payload: str) -> None:
-    """Persist a message. Idempotent on (sender, msg_id)."""
+    """Persist an undelivered message. Idempotent on (sender, msg_id)."""
     if len(payload) > MAX_PAYLOAD_CHARS:
         raise QueueError("too_large")
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
-        if db.get(User, recipient) is None:
-            raise QueueError("unknown_recipient")
-        if db.get(QueuedMessage, (sender, msg_id)) is not None:
-            return  # replay: already persisted
         depth = (
             db.query(func.count())
             .select_from(QueuedMessage)
             .filter(QueuedMessage.recipient_phone == recipient)
             .scalar()
         )
-        if depth >= MAX_QUEUE_PER_RECIPIENT:
+        if depth is not None and depth >= MAX_QUEUE_PER_RECIPIENT:
             raise QueueError("recipient_queue_full")
-        db.add(QueuedMessage(
-            sender_phone=sender, id=msg_id, recipient_phone=recipient,
-            payload=payload, expires_at=_now() + TTL,
-        ))
+
+        db.add(
+            QueuedMessage(
+                sender_phone=sender,
+                id=msg_id,
+                recipient_phone=recipient,
+                payload=payload,
+                expires_at=_now() + TTL,
+            )
+        )
         db.commit()
     except IntegrityError:
-        db.rollback()  # concurrent replay of the same message: fine
+        db.rollback()
+        # Distinguish FK failure from idempotent replay without check-then-insert.
+        if db.get(User, recipient) is None:
+            raise QueueError("unknown_recipient")
+        if db.get(User, sender) is None:
+            raise QueueError("unknown_sender")
+        return
+    except QueueError:
+        db.rollback()
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception(
+            "queue_enqueue_failed",
+            extra={"event": "queue_enqueue_failed", "to": phone_hash(recipient)},
+        )
+        raise QueueError("queue_unavailable")
     finally:
         db.close()
 
 
 def pending_for(recipient: str, limit: int = 500) -> list[tuple[str, str, str]]:
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
         rows = (
             db.query(QueuedMessage)
@@ -62,14 +86,19 @@ def pending_for(recipient: str, limit: int = 500) -> list[tuple[str, str, str]]:
             .all()
         )
         return [(r.sender_phone, r.id, r.payload) for r in rows]
+    except SQLAlchemyError:
+        log.exception(
+            "queue_fetch_failed",
+            extra={"event": "queue_fetch_failed", "user": phone_hash(recipient)},
+        )
+        return []
     finally:
         db.close()
 
 
 def ack(recipient: str, sender: str, msg_id: str) -> bool:
-    """Delete a delivered message. Scoped to the recipient so nobody can
-    delete someone else's queue. True only if a row was actually removed."""
-    db = SessionLocal()
+    """Delete a delivered message. Scoped to recipient so callers cannot delete others' queues."""
+    db = database.SessionLocal()
     try:
         n = (
             db.query(QueuedMessage)
@@ -82,63 +111,114 @@ def ack(recipient: str, sender: str, msg_id: str) -> bool:
         )
         db.commit()
         return n > 0
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception(
+            "queue_ack_failed",
+            extra={"event": "queue_ack_failed", "user": phone_hash(recipient)},
+        )
+        return False
     finally:
         db.close()
 
 
-def add_receipt(sender: str, msg_id: str) -> None:
-    db = SessionLocal()
+def add_receipt(sender: str, recipient: str, msg_id: str, payload: str = "{}") -> None:
+    if len(payload) > MAX_PAYLOAD_CHARS:
+        raise QueueError("too_large")
+    db = database.SessionLocal()
     try:
-        db.merge(PendingReceipt(sender_phone=sender, message_id=msg_id,
-                                expires_at=_now() + TTL))
+        db.add(
+            PendingReceipt(
+                sender_phone=sender,
+                id=msg_id,
+                recipient_phone=recipient,
+                payload=payload,
+                expires_at=_now() + TTL,
+            )
+        )
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        if db.get(User, sender) is None or db.get(User, recipient) is None:
+            raise QueueError("unknown_user")
+        return
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception(
+            "receipt_add_failed",
+            extra={"event": "receipt_add_failed", "user": phone_hash(sender)},
+        )
+        raise QueueError("queue_unavailable")
     finally:
         db.close()
 
 
 def receipts_for(sender: str) -> list[str]:
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
-        return [r.message_id for r in
-                db.query(PendingReceipt).filter(PendingReceipt.sender_phone == sender).all()]
+        rows = (
+            db.query(PendingReceipt)
+            .filter(PendingReceipt.sender_phone == sender)
+            .order_by(PendingReceipt.created_at)
+            .all()
+        )
+        return [r.id for r in rows]
+    except SQLAlchemyError:
+        log.exception(
+            "receipt_fetch_failed",
+            extra={"event": "receipt_fetch_failed", "user": phone_hash(sender)},
+        )
+        return []
     finally:
         db.close()
 
 
-def delete_receipt(sender: str, msg_id: str) -> None:
-    db = SessionLocal()
+def delete_receipt(sender: str, msg_id: str) -> bool:
+    db = database.SessionLocal()
     try:
-        db.query(PendingReceipt).filter(
-            PendingReceipt.sender_phone == sender,
-            PendingReceipt.message_id == msg_id,
-        ).delete()
+        n = (
+            db.query(PendingReceipt)
+            .filter(
+                PendingReceipt.sender_phone == sender,
+                PendingReceipt.id == msg_id,
+            )
+            .delete()
+        )
         db.commit()
+        return n > 0
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception(
+            "receipt_delete_failed",
+            extra={"event": "receipt_delete_failed", "user": phone_hash(sender)},
+        )
+        return False
     finally:
         db.close()
 
 
 def purge_expired() -> tuple[int, int]:
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
         now = _now()
         m = db.query(QueuedMessage).filter(QueuedMessage.expires_at < now).delete()
         r = db.query(PendingReceipt).filter(PendingReceipt.expires_at < now).delete()
         db.commit()
         return m, r
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception("queue_purge_failed", extra={"event": "queue_purge_failed"})
+        return 0, 0
     finally:
         db.close()
 
 
 def queue_depth() -> int:
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
-        return db.query(func.count()).select_from(QueuedMessage).scalar()
+        return db.query(func.count()).select_from(QueuedMessage).scalar() or 0
+    except SQLAlchemyError:
+        log.exception("queue_depth_failed", extra={"event": "queue_depth_failed"})
+        return 0
     finally:
         db.close()
-
-'''The above code defines a message queue service for a chat application. 
-It provides functions to enqueue messages, retrieve pending messages for a recipient, acknowledge delivered messages, 
-add and retrieve delivery receipts, delete receipts, purge expired messages and receipts, 
-and get the current queue depth. The service uses SQLAlchemy to interact with the database and defines custom exceptions for error handling.
-The TTL (time-to-live) for messages and receipts is set to 30 days,
-and there are limits on the maximum number of queued messages per recipient and the maximum payload size.'''

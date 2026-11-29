@@ -171,3 +171,21 @@ export function clearConversationList() {
   contactListEl.replaceChildren();
   refreshContactsEmpty();
 }
+
+let toastTimer = null;
+export function showToast(message, duration = 3500) {
+  let el = document.getElementById("toast-banner");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast-banner";
+    el.className = "toast";
+    el.setAttribute("role", "status");
+    document.body.appendChild(el);
+  }
+  el.textContent = message; // textContent, never innerHTML
+  el.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove("visible");
+  }, duration);
+}

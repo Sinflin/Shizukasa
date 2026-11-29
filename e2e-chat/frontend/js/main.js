@@ -6,6 +6,7 @@ import {
   getAccessToken,
   isLoggedIn,
   clearSession,
+  logout,
 } from "./auth.js";
 import { fetchContacts, addContact } from "./contacts.js";
 import {
@@ -21,6 +22,7 @@ import {
   currentTime,
   addConversationItem,
   clearConversationList,
+  showToast,
 } from "./ui.js";
 
 const messageStore = {}; // per-peer history, in memory only
@@ -47,6 +49,7 @@ const backBtn = document.getElementById("back-to-sidebar");
 const addContactForm = document.getElementById("add-contact-form");
 const addContactInput = document.getElementById("add-contact-input");
 const addContactError = document.getElementById("add-contact-error");
+const logoutBtn = document.getElementById("logout-btn");
 
 function isSessionError(err) {
   return err.message.startsWith("Session expired") || err.message === "Not authenticated";
@@ -66,6 +69,7 @@ function showLogin() {
   phoneForm.classList.remove("hidden");
   otpInput.value = "";
   otpError.textContent = "";
+  otpDevHint.textContent = "";
 }
 
 phoneForm.addEventListener("submit", async (e) => {
@@ -78,7 +82,7 @@ phoneForm.addEventListener("submit", async (e) => {
     const { otp_dev_only } = await requestOtp(pendingPhoneNumber);
     phoneForm.classList.add("hidden");
     otpForm.classList.remove("hidden");
-    otpDevHint.textContent = `DEV ONLY — your code: ${otp_dev_only}`;
+    otpDevHint.textContent = otp_dev_only ? `DEV ONLY — your code: ${otp_dev_only}` : "";
     otpInput.focus();
   } catch (err) {
     phoneError.textContent = err.message;
@@ -103,12 +107,26 @@ otpBackBtn.addEventListener("click", () => {
   phoneForm.classList.remove("hidden");
   otpInput.value = "";
   otpError.textContent = "";
+  otpDevHint.textContent = "";
 });
+
+if (logoutBtn) {
+  logoutBtn.addEventListener("click", async () => {
+    await logout();
+    showLogin();
+  });
+}
 
 // ---------- Socket + contacts ----------
 function connectSocket() {
   if (chat) chat.disconnect();
-  chat = new ChatSocket(getAccessToken, handleIncoming, setConnectionStatus, handleAuthFailure);
+  chat = new ChatSocket(
+    getAccessToken,
+    handleIncoming,
+    setConnectionStatus,
+    handleAuthFailure,
+    showToast
+  );
   chat.connect();
 }
 
@@ -235,6 +253,7 @@ function handleIncoming(raw) {
 
   if (data.error) {
     console.error("[main] server rejected our last message:", data.error);
+    showToast(data.error);
     return;
   }
 

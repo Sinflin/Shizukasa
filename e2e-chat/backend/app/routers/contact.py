@@ -1,16 +1,22 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models.user import User
+from app.logging_config import phone_hash
 from app.models.contact import Contact
+from app.models.user import User
+from app.rate_limit import SlidingWindowLimiter
 from app.schemas.contact import AddContactRequest, ContactResponse
 
 router = APIRouter(prefix="/contacts", tags=["contacts"])
-#Based on the code provided, this is a FastAPI router that handles endpoints related to managing contacts for users. 
-#It includes functionality for adding a new contact and listing existing contacts for the authenticated user. 
-#The router uses dependency injection to get the current authenticated user and the database session.
+log = logging.getLogger("chat")
+
+_add_contact_limiter = SlidingWindowLimiter(limit=10, window_seconds=60)
+
 
 @router.post("/add", response_model=ContactResponse, status_code=status.HTTP_201_CREATED)
 def add_contact(
@@ -18,33 +24,56 @@ def add_contact(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if not _add_contact_limiter.allow(current_user.phone_number):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many contact requests; try again later")
+
+    # Generic 404 matches unknown numbers to prevent phone-number enumeration.
     if payload.contact_phone_number == current_user.phone_number:
-        raise HTTPException(status_code=400, detail="Cannot add yourself as a contact")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cannot add contact")
 
-    target = db.query(User).filter(User.phone_number == payload.contact_phone_number).first()
-    if not target:
-        raise HTTPException(status_code=404, detail="No user with that phone number")
-
-    contact_id = f"{current_user.phone_number}:{target.phone_number}"
-    existing = db.query(Contact).filter(Contact.id == contact_id).first()
-    if existing:
-        raise HTTPException(status_code=409, detail="Contact already added")
-
+    contact_id = f"{current_user.phone_number}:{payload.contact_phone_number}"
     contact = Contact(
         id=contact_id,
         owner_phone=current_user.phone_number,
-        contact_phone=target.phone_number,
+        contact_phone=payload.contact_phone_number,
     )
-    db.add(contact)
-    db.commit()
-    db.refresh(contact)
+    try:
+        db.add(contact)
+        db.commit()
+        db.refresh(contact)
+    except IntegrityError:
+        db.rollback()
+        try:
+            target = db.get(User, payload.contact_phone_number)
+        except SQLAlchemyError:
+            log.exception("contact_lookup_failed", extra={"event": "contact_lookup_failed"})
+            raise HTTPException(status_code=500, detail="Failed to add contact")
+        if target is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cannot add contact")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Contact already added")
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception(
+            "contact_add_failed",
+            extra={"event": "contact_add_failed", "user": phone_hash(current_user.phone_number)},
+        )
+        raise HTTPException(status_code=500, detail="Failed to add contact")
 
+    log.info("contact_added", extra={"event": "contact_added", "user": phone_hash(current_user.phone_number)})
     return ContactResponse(contact_phone_number=contact.contact_phone, added_at=contact.added_at)
 
 
 @router.get("/", response_model=list[ContactResponse])
 def list_contacts(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    contacts = db.query(Contact).filter(Contact.owner_phone == current_user.phone_number).all()
+    try:
+        contacts = db.query(Contact).filter(Contact.owner_phone == current_user.phone_number).all()
+    except SQLAlchemyError:
+        log.exception(
+            "contact_list_failed",
+            extra={"event": "contact_list_failed", "user": phone_hash(current_user.phone_number)},
+        )
+        raise HTTPException(status_code=500, detail="Failed to load contacts")
+
     return [
         ContactResponse(contact_phone_number=c.contact_phone, added_at=c.added_at)
         for c in contacts
