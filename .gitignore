@@ -4,14 +4,21 @@ dist/
 .output/
 .vite/
 .turbo/
+.vinxi/
+coverage/
+*.tsbuildinfo
 
 # ─── Environment / secrets ─────────────────────────────────
 .env
 .env.local
-.env.*.local
+.env.*
+!.env.example
 
 # ─── Python (e2e-chat backend) ─────────────────────────────
 __pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.pyc
 *.pyo
 .venv/
@@ -31,4 +38,11 @@ Thumbs.db
 
 # ─── Database files (if using SQLite locally) ───────────────
 *.db
+*.db-*
+*.sqlite
 *.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# ─── Local archive copy ─────────────────────────────────────
+/shizukasa-website.rar
