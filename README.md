@@ -15,16 +15,19 @@ sync) at a much smaller scale.
 ## Status
 
 - **Phase 1 — Bare-bones WebSocket messaging:** ✅ Complete
-- **Phase 2 (2a–2c) — OTP auth, contacts & frontend wiring:** ✅ Complete
-- **Offline Queue — Persistent undelivered message queue & receipts:** ✅ Complete
-- **Phase 2d — Security hardening & test suite:** ✅ Complete
+- **Phase 2 (2a–2d) — OTP auth, contacts, frontend wiring & security hardening:** ✅ Complete
+- **Phase 3 — End-to-end encryption (client-side keys & ratchet):** ⏳ Planned
+- **Phase 4 — Reliable delivery, offline queue & delivery receipts:** ✅ Complete
 
-The app supports authenticated 1-on-1 text messaging over WebSockets with
-contact-gated delivery, offline message queueing and drain-on-connect, OTP
-phone-number authentication with lockout and rate limiting, rotating refresh
-tokens with reuse detection, CSP-protected frontend UI, and an automated
-`pytest` security test suite. The OTP service currently echoes `otp_dev_only`
-only when `ENV=dev` pending a real SMS provider.
+The app supports authenticated 1-on-1 messaging over WebSockets with
+contact-gated delivery, persistent offline queueing (`queued_messages` deleted
+only upon recipient `ack`), delivery receipts (`sent` / `delivered` UI ticks and
+offline `receipts` table), OTP phone-number authentication with lockout and
+rate limiting, rotating refresh tokens with reuse detection, CSP-protected
+frontend UI, and an automated `pytest` security and delivery test suite.
+Message payloads use the opaque `ciphertext` wire field (currently carrying
+plaintext until Phase 3 adds client-side encryption), and the OTP service
+echoes `otp_dev_only` only when `ENV=dev` pending a real SMS provider.
 
 ---
 
@@ -55,27 +58,31 @@ only when `ENV=dev` pending a real SMS provider.
   - Enforces DB uniqueness (`uq_owner_contact`), non-self constraint (`ck_no_self_contact`), and SQLite foreign keys (`PRAGMA foreign_keys=ON`)
   - Catches `IntegrityError` (`409` duplicate, generic `404` for unknown numbers and self-add to prevent enumeration)
   - Rate-limited to 10 adds per minute per user
-- **Hardened WebSocket transport (`/ws`)**
+- **Hardened WebSocket transport (`/ws` in `app/websocket/chat_socket.py`)**
   - Origin header validated against `settings.allowed_origins` (closes `4003` on mismatch)
   - 10s auth handshake timeout (`asyncio.wait_for`, closes `4001` on failure/timeout)
-  - 8 KB maximum frame size (closes `1009`) and strict Pydantic frame validation (`WSAuthPayload`, `WSMessagePayload`)
-  - Per-connection `TokenBucket` rate limit (20 messages burst, 2/sec refill); drops excess with `{"error": "rate_limited"}` and closes (`1008`) after 5 consecutive violations
-  - Contact-gated delivery: allowed only if sender added recipient OR recipient added sender (`{"error": "not_permitted"}` regardless of whether recipient exists)
+  - 8 KB maximum frame size (closes `1009`) and strict Pydantic discriminated union validation (`WSAuthPayload`, `WSSendFrame`, `WSAckFrame`)
+  - Per-connection `TokenBucket` rate limit (20 messages burst, 2/sec refill); drops excess with `{"type": "error", "code": "rate_limited"}` and closes (`1008`) after 5 consecutive violations
+  - Contact-gated delivery: allowed only if sender added recipient OR recipient added sender (`{"type": "error", "code": "not_permitted", "msg_id": ...}` regardless of whether recipient exists)
   - Targeted 1-on-1 delivery via `ConnectionManager` (behind `MessageBroker` ABC) with stale-socket cleanup (`disconnect(user_id, websocket)` only removes the matching socket; duplicate logins close old socket with `4002`)
-- **Offline message queue & receipts (`message_queue.py`)**
-  - Undelivered messages persist in `queued_messages` (max 1000/recipient, 30-day TTL, idempotent on `(sender_phone, id)`) and drain in order upon recipient reconnect
-  - Supports `pending_receipts` and an hourly background purge task for expired records
+- **Reliable delivery, offline queue & receipts (`message_queue.py`, `routers/chat.py`)**
+  - Undelivered opaque payloads persist in `queued_messages` (`MAX_QUEUE_PER_RECIPIENT = 1000`, 30-day TTL, idempotent on `(sender_phone, msg_id)`) and are deleted only when the recipient sends an `ack` frame (scoped to recipient)
+  - Server replies `sent` on DB persistence, forwards `message` to an online recipient or drains via keyset pagination (`BATCH_SIZE = 50`) on reconnect, and relays `delivered` receipts live or via the `receipts` table (30-day TTL) when the sender is offline
+  - Background hourly asyncio purge loop (`PURGE_BATCH_SIZE = 500`) cleans expired rows from `queued_messages` and `receipts`
+  - `GET /chat/pending-count` returns the authenticated user's queued message count
 
 ### Observability & Security Headers
-- Structured JSON logs (`logging_config.py`) logging truncated SHA-256 digests (`phone_hash()`) instead of raw phone numbers, OTPs, tokens, or message bodies
-- `GET /health` database readiness probe (`SELECT 1`, returns `503` on failure)
-- `GET /metrics` in-memory counters (`auth_failures`, `ws_connections`, `ws_rate_limited`, `messages_rejected`), exposed only when `ENV=dev` (`404` otherwise)
+- Structured JSON logs (`logging_config.py`) logging truncated SHA-256 digests (`phone_hash()`) instead of raw phone numbers, OTPs, tokens, or message ciphertexts
+- `GET /health` verifies the background purge task is still running and probes DB readiness (`SELECT 1`), returning `503` if either fails
+- `GET /metrics` exposes in-memory counters (`auth_failures`, `ws_connections`, `ws_rate_limited`, `messages_rejected`, `messages_accepted`, `messages_delivered`, `purge_rows`, `push_failures`) and a 30s TTL-cached `queue_depth`, enabled only when `ENV=dev` (`404` otherwise)
 - HTTP security headers middleware: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/auth/*`; CORS restricted to `settings.allowed_origins`
 
 ### Frontend (`e2e-chat/frontend/`)
 - 2-panel chat UI (sidebar + thread, collapses under 760px) with warm paper-and-ink-brown styling and ink-wash SVG/image motifs
 - Content Security Policy `<meta>` tag in `index.html` (`default-src 'self'`, strict `connect-src`, `style-src`, `font-src`, `img-src`, `script-src`)
-- Safe DOM rendering via `textContent` (never `innerHTML`), toast notifications (`showToast()`) for non-fatal errors (`rate_limited`, `not_permitted`) without dropping the socket
+- Reliable client delivery in `websocket.js`: client-generated `crypto.randomUUID()` `msg_id`, `pendingResend` buffer (max 100) re-sent on reconnect/token refresh, automatic `ack` emission on `message` frames, and at-least-once deduplication (`seenIds`, max 500)
+- Delivery status indicators in `ui.js` / `style.css`: pending clock icon → single tick on server `sent` → double tick on recipient `delivered`
+- Safe DOM rendering via `textContent` (never `innerHTML`), toast notifications (`showToast()`) for non-fatal errors without dropping the socket
 - Sidebar **Logout** button calling `/auth/logout` and clearing `sessionStorage`
 - Exponential-backoff WS reconnect skipping terminal close codes `4001`, `4002`, `4003`, and `1009`
 - Automatic `401` token refresh in `authedFetch()` and readable `429` handling in `auth.js`
@@ -91,31 +98,31 @@ only when `ENV=dev` pending a real SMS provider.
 - **Database:** SQLite via SQLAlchemy (`PRAGMA foreign_keys=ON`)
 - **Auth:** Phone number + OTP → JWT access & rotating refresh tokens
 - **Structure:**
-  - `app/main.py` — FastAPI app, lifespan purge task, CORS + security headers middleware, `/health`, `/metrics`, hardened `/ws` endpoint
+  - `app/main.py` — FastAPI app, hourly lifespan purge loop, CORS + security headers middleware, `/health`, `/metrics`, router & `/ws` wiring
   - `app/config.py` — `pydantic-settings` config (`env`, `secret_key` validator, `allowed_origins`, OTP limits)
   - `app/database.py` — SQLAlchemy engine, SQLite FK listener, session factory, `Base`
   - `app/dependencies.py` — `get_current_user` Bearer dependency
   - `app/logging_config.py` — JSON formatter and `phone_hash()` helper
-  - `app/metrics.py` — thread-safe in-memory counters
+  - `app/metrics.py` — thread-safe in-memory counters and 30s TTL-cached queue depth
   - `app/rate_limit.py` — `SlidingWindowLimiter` and `TokenBucket`
-  - `app/models/` — `User` (`users`), `OTPRequest` (`otp_requests`), `RefreshToken` (`refresh_tokens`), `Contact` (`contacts`), `QueuedMessage` (`queued_messages`), `PendingReceipt` (`pending_receipts`)
-  - `app/schemas/` — Pydantic validation models for `auth.py`, `contact.py`, and `message.py`
+  - `app/models/` — `User` (`users`), `OTPRequest` (`otp_requests`), `RefreshToken` (`refresh_tokens`), `Contact` (`contacts`), `QueuedMessage` (`queued_messages`), `Receipt` (`receipts`)
+  - `app/schemas/` — Pydantic validation models for `auth.py`, `contact.py`, and typed WS frames in `message.py`
   - `app/services/` — `jwt_handler.py`, `otp_service.py`, `message_queue.py`
-  - `app/routers/` — `auth.py`, `contact.py`
-  - `app/websocket/connection_manager.py` — `MessageBroker` ABC and `ConnectionManager`
-  - `tests/` — `conftest.py`, `test_phase1_ws.py`, `test_phase2_auth_contacts.py`, `test_phase2d_security.py`
+  - `app/routers/` — `auth.py`, `contact.py`, `chat.py` (`/chat/pending-count`)
+  - `app/websocket/` — `connection_manager.py` (`MessageBroker` ABC, `ConnectionManager`), `chat_socket.py` (`/ws` endpoint, keyset drain, send/ack handlers)
+  - `tests/` — `conftest.py`, `test_phase1_ws.py`, `test_phase2_auth_contacts.py`, `test_phase2d_security.py`, `test_phase4_delivery.py`
 
 ### Frontend (`e2e-chat/frontend/`)
 
 - **Stack:** Vanilla HTML/CSS/ES modules (no framework)
 - **Structure:**
   - `frontend/index.html` — CSP meta tag, sidebar with search, add-contact form, logout button, thread panel, login overlay
-  - `frontend/css/style.css` — design tokens, responsive layout, logout button, toast banner styles
+  - `frontend/css/style.css` — design tokens, responsive layout, logout button, toast banner, and tick styles
   - `frontend/js/auth.js` — `/auth/*` requests, `logout()`, `429` handling, `sessionStorage` tokens, `authedFetch()`
   - `frontend/js/contacts.js` — `/contacts/*` REST helpers
-  - `frontend/js/main.js` — UI/socket orchestrator, in-memory `messageStore`, login/logout wiring
-  - `frontend/js/ui.js` — pure DOM rendering (`renderMessage()`, `showToast()`, contact list & status helpers)
-  - `frontend/js/websocket.js` — `ChatSocket` lifecycle, auth handshake, non-fatal error handling, backoff/close code handling
+  - `frontend/js/main.js` — UI/socket orchestrator, in-memory `messageStore` (`msg_id` + status), login/logout wiring
+  - `frontend/js/ui.js` — pure DOM rendering (`renderMessage()`, `updateMessageStatus()`, `showToast()`, contact list & status helpers)
+  - `frontend/js/websocket.js` — `ChatSocket` lifecycle, typed frame routing, `pendingResend`, auto-`ack`, `seenIds` deduplication, backoff/close code handling
   - `frontend/assets/` — `Chat-bg.png`, `branch.svg`, `mountains.svg`
 
 ### Landing / Marketing Site (`shizukasa-website/`)
@@ -126,20 +133,28 @@ only when `ENV=dev` pending a real SMS provider.
 ### Message flow
 
 ```
-Client A ──(WS: {token: "..."})──→ FastAPI /ws (Origin + 10s auth timeout)
-                                       │
-                            _authenticate_socket() → decode JWT → user_id
-                                       │
-                            ConnectionManager.register(user_id, ws) + drain queue
-                                       │
-Client A ──(WS: {to, message})───→ /ws (<= 8 KB, TokenBucket, Contact check)
-                                       │
-                        ┌──────────────┴──────────────┐
-                        ▼ online                      ▼ offline
-         ConnectionManager.send_to_user()     message_queue.enqueue()
-                        │                             │
-                        ▼                             ▼
-         Client B ←(WS: {from, id, message})   drained on Client B connect
+Client A ──(WS: {token: "..."})────────────────→ /ws (Origin + 10s auth timeout)
+                                                       │
+                                            _authenticate_socket() → user_id
+                                                       │
+                                            register() + flush pending queue & receipts
+                                                       │
+Client A ──(WS: send {msg_id, to, ciphertext})→ /ws (<= 8 KB, TokenBucket, Contact check)
+                                                       │
+                                            message_queue.enqueue() (idempotent)
+                                            Client A ←(WS: sent {msg_id})
+                                                       │
+                                      ┌────────────────┴────────────────┐
+                                      ▼ online                          ▼ offline
+                           manager.send_to_user()             stays in queued_messages
+                                      │                                 │
+                                      └──────────→ Client B ←(WS: message) on connect
+                                                       │
+Client B ──(WS: ack {msg_id, from})────────────→ mq.ack() deletes row
+                                                       │
+                                      ┌────────────────┴────────────────┐
+                                      ▼ sender online                   ▼ sender offline
+                           Client A ←(WS: delivered)          stored in receipts table
 ```
 
 ### Auth flow
@@ -173,7 +188,7 @@ ENV=dev
 SECRET_KEY=dev-only-secret-change-me
 ```
 
-> In non-`dev` environments (`ENV=prod`), startup fails unless `SECRET_KEY` is at least 32 characters and not the dev default. If upgrading from a pre-Phase 2d SQLite database, remove the old `e2e-chat/backend/chat_app.db` so updated tables are created cleanly.
+> In non-`dev` environments (`ENV=prod`), startup fails unless `SECRET_KEY` is at least 32 characters and not the dev default. If upgrading from an earlier SQLite database schema, remove the old `e2e-chat/backend/chat_app.db` so updated tables (`queued_messages`, `receipts`) are created cleanly.
 
 ### Backend
 
@@ -220,18 +235,18 @@ bun run dev          # or npm run dev
 
 ## Roadmap
 
-| Phase | Scope                                                       | Status        |
-| ----- | ----------------------------------------------------------- | ------------- |
-| 1     | Bare-bones WebSocket send/receive                           | ✅ Done       |
-| 2a    | OTP auth + JWT tokens + contact management                  | ✅ Done       |
-| 2b    | Gate WebSocket endpoint behind auth                         | ✅ Done       |
-| 2c    | Wire frontend to auth endpoints + login UI                  | ✅ Done       |
-| 2d    | Security hardening, offline queue & pytest suite            | ✅ Done       |
-| 3     | End-to-end encryption (HKDF-based ratchet, forward secrecy) | Planned       |
-| 4     | Minimized server-side metadata & full receipt flow          | Planned       |
-| 5     | Presence (online/offline, last seen)                        | Planned       |
-| 6     | Multi-device sync                                           | Planned       |
-| 7     | Redis pub/sub `MessageBroker` & horizontal scaling          | Planned       |
+| Phase | Scope                                                       | Status  |
+| ----- | ----------------------------------------------------------- | ------- |
+| 1     | Bare-bones WebSocket send/receive                           | ✅ Done |
+| 2a    | OTP auth + JWT tokens + contact management                  | ✅ Done |
+| 2b    | Gate WebSocket endpoint behind auth                         | ✅ Done |
+| 2c    | Wire frontend to auth endpoints + login UI                  | ✅ Done |
+| 2d    | Security hardening & pytest suite                           | ✅ Done |
+| 3     | End-to-end encryption (HKDF-based ratchet, forward secrecy) | Planned |
+| 4     | Reliable delivery, offline queue, receipts & UI ticks       | ✅ Done |
+| 5     | Presence (online/offline, last seen)                        | Planned |
+| 6     | Multi-device sync                                           | Planned |
+| 7     | Redis pub/sub `MessageBroker` & horizontal scaling          | Planned |
 
 **Near-term to-dos:**
 
@@ -239,7 +254,6 @@ bun run dev          # or npm run dev
 - End-to-end encryption handshake and message payload encryption/decryption in frontend
 - Replace dev-only OTP echo with a real SMS provider (e.g. Twilio)
 - Swap `ConnectionManager` (`MessageBroker`) for a Redis pub/sub backend when scaling across workers
-- Wire WebSocket delivery receipt acks between clients and `pending_receipts`
 
 ---
 

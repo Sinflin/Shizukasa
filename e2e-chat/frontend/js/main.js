@@ -11,6 +11,7 @@ import {
 import { fetchContacts, addContact } from "./contacts.js";
 import {
   renderMessage,
+  updateMessageStatus,
   clearThread,
   setConnectionStatus,
   setActiveContactName,
@@ -59,7 +60,6 @@ function isSessionError(err) {
 function showLogin() {
   if (chat) chat.disconnect();
   chat = null;
-  // A different user may log in next — nothing from this session should survive.
   Object.keys(messageStore).forEach((k) => delete messageStore[k]);
   clearConversationList();
   clearThread();
@@ -119,19 +119,22 @@ if (logoutBtn) {
 
 // ---------- Socket + contacts ----------
 function connectSocket() {
+  const prevPending = chat ? chat.pendingResend : null;
   if (chat) chat.disconnect();
-  chat = new ChatSocket(
-    getAccessToken,
-    handleIncoming,
-    setConnectionStatus,
-    handleAuthFailure,
-    showToast
-  );
+  chat = new ChatSocket(getAccessToken, {
+    onMessage: handleIncoming,
+    onSent: handleSent,
+    onDelivered: handleDelivered,
+    onStatusChange: setConnectionStatus,
+    onAuthFailure: handleAuthFailure,
+    onError: (msg) => showToast(msg),
+  });
+  if (prevPending) {
+    prevPending.forEach((v, k) => chat.pendingResend.set(k, v));
+  }
   chat.connect();
 }
 
-// Server rejected our token (usually the short-lived access token expiring).
-// Try one refresh; only fall back to the login screen if that fails too.
 async function handleAuthFailure(authError) {
   console.error("[main] socket auth failed:", authError);
   if (recoveringAuth) return;
@@ -200,21 +203,63 @@ form.addEventListener("submit", (e) => {
   }
 
   const timeStr = currentTime();
-  const sent = chat.send(to, text);
-  if (!sent) {
-    console.warn("[main] message not sent — connection is down");
-    return;
-  }
+  const msgId = chat.send(to, text);
 
   if (!messageStore[to]) messageStore[to] = [];
-  const msgObj = { text, direction: "outgoing", time: timeStr };
+  const msgObj = { msg_id: msgId, text, direction: "outgoing", time: timeStr, status: "pending" };
   messageStore[to].push(msgObj);
 
-  renderMessage(msgObj);
+  if (getActiveUserId() === to) renderMessage(msgObj);
   updateSidebarPreview(to, text, timeStr);
   input.value = "";
   input.focus();
 });
+
+function handleSent(msgId) {
+  for (const msgs of Object.values(messageStore)) {
+    const entry = msgs.find((m) => m.msg_id === msgId);
+    if (entry) {
+      entry.status = "sent";
+      updateMessageStatus(msgId, "sent");
+      return;
+    }
+  }
+}
+
+function handleDelivered(msgId) {
+  for (const msgs of Object.values(messageStore)) {
+    const entry = msgs.find((m) => m.msg_id === msgId);
+    if (entry) {
+      entry.status = "delivered";
+      updateMessageStatus(msgId, "delivered");
+      return;
+    }
+  }
+}
+
+function formatTimestamp(ts) {
+  if (!ts) return currentTime();
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime())
+    ? currentTime()
+    : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function handleIncoming(data) {
+  const senderId = data.from;
+  const messageText = data.ciphertext;
+  const timeStr = formatTimestamp(data.ts);
+  if (!senderId || !messageText) return;
+
+  addConversationItem(senderId);
+
+  if (!messageStore[senderId]) messageStore[senderId] = [];
+  const msgObj = { msg_id: data.msg_id, text: messageText, direction: "incoming", time: timeStr };
+  messageStore[senderId].push(msgObj);
+
+  if (getActiveUserId() === senderId) renderMessage(msgObj);
+  updateSidebarPreview(senderId, messageText, timeStr);
+}
 
 conversationList.addEventListener("click", (e) => {
   const item = e.target.closest(".conversation-item");
@@ -242,41 +287,7 @@ function loadConversationThread(userId) {
   (messageStore[userId] || []).forEach((msg) => renderMessage(msg));
 }
 
-function handleIncoming(raw) {
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    console.error("[main] received non-JSON payload:", raw);
-    return;
-  }
-
-  if (data.error) {
-    console.error("[main] server rejected our last message:", data.error);
-    showToast(data.error);
-    return;
-  }
-
-  const senderId = data.from;
-  const messageText = data.message;
-  const timeStr = currentTime();
-  if (!senderId || !messageText) return;
-
-  // A sender who isn't in our contacts still gets a sidebar entry
-  // (local only — it isn't saved as a contact).
-  addConversationItem(senderId);
-
-  if (!messageStore[senderId]) messageStore[senderId] = [];
-  const msgObj = { text: messageText, direction: "incoming", time: timeStr };
-  messageStore[senderId].push(msgObj);
-
-  if (getActiveUserId() === senderId) renderMessage(msgObj);
-  updateSidebarPreview(senderId, messageText, timeStr);
-}
-
 // ---------- Boot ----------
-// sessionStorage survives a refresh within the tab, so skip the login screen
-// if a token exists. A dead token falls back to login via handleAuthFailure.
 setActiveContactName("Select a conversation");
 if (isLoggedIn()) {
   loginOverlay.classList.add("hidden");

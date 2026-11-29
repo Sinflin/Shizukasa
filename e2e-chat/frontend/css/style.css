@@ -398,6 +398,14 @@ svg {
   stroke: var(--ink-faint);
 }
 
+.message .meta .tick-double {
+  width: 17px;
+}
+
+.message .meta .tick-pending {
+  opacity: 0.55;
+}
+
 .message.outgoing .meta .tick.read {
   stroke: var(--accent);
 }

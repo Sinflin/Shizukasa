@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+
+from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from jose import JWTError
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
+
+import app.database as database
+import app.metrics as metrics
+from app.config import settings
+from app.logging_config import phone_hash
+from app.models.contact import Contact
+from app.models.user import User
+from app.rate_limit import TokenBucket
+from app.schemas.message import (
+    WSAckFrame,
+    WSAuthPayload,
+    WSClientFrame,
+    WSSendFrame,
+    WSServerDeliveredFrame,
+    WSServerErrorFrame,
+    WSServerMessageFrame,
+    WSServerSentFrame,
+)
+from app.services import message_queue as mq
+from app.services.jwt_handler import decode_token
+from app.websocket.connection_manager import ConnectionManager
+
+log = logging.getLogger("chat")
+
+MAX_WS_FRAME_BYTES = 8192
+AUTH_TIMEOUT_SEC = 10
+RATE_LIMIT_CAPACITY = 20
+RATE_LIMIT_REFILL = 2.0
+MAX_CONSECUTIVE_VIOLATIONS = 5
+
+_CLIENT_FRAME_ADAPTER = TypeAdapter(WSClientFrame)
+manager = ConnectionManager()
+
+
+def _user_exists(phone_number: str) -> bool:
+    db = database.SessionLocal()
+    try:
+        return db.get(User, phone_number) is not None
+    finally:
+        db.close()
+
+
+def _contact_exists(sender: str, recipient: str) -> bool:
+    db = database.SessionLocal()
+    try:
+        return (
+            db.query(Contact)
+            .filter(
+                or_(
+                    (Contact.owner_phone == sender) & (Contact.contact_phone == recipient),
+                    (Contact.owner_phone == recipient) & (Contact.contact_phone == sender),
+                )
+            )
+            .first()
+            is not None
+        )
+    finally:
+        db.close()
+
+
+def _iso_utc(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+async def _send_error(websocket: WebSocket, code: str, msg_id: str | None = None) -> None:
+    payload = WSServerErrorFrame(code=code, msg_id=msg_id).model_dump_json(exclude_none=True)
+    try:
+        await websocket.send_text(payload)
+    except Exception:
+        log.warning("ws_error_send_failed", extra={"event": "ws_error_send_failed", "code": code})
+
+
+async def _authenticate_socket(websocket: WebSocket) -> str | None:
+    try:
+        raw = await websocket.receive_text()
+        if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
+            await websocket.send_text(json.dumps({"error": "message_too_large"}))
+            await websocket.close(code=1009)
+            return None
+        payload = WSAuthPayload.model_validate_json(raw)
+    except WebSocketDisconnect:
+        return None
+    except (ValidationError, ValueError):
+        await websocket.send_text(json.dumps({"error": "invalid_auth"}))
+        await websocket.close(code=4001)
+        return None
+
+    try:
+        user_id = decode_token(payload.token, expected_type="access")
+    except JWTError:
+        await websocket.send_text(json.dumps({"error": "invalid_token"}))
+        await websocket.close(code=4001)
+        return None
+
+    try:
+        exists = await run_in_threadpool(_user_exists, user_id)
+    except SQLAlchemyError:
+        log.exception("ws_auth_db_failed", extra={"event": "ws_auth_db_failed"})
+        await websocket.send_text(json.dumps({"error": "service_unavailable"}))
+        await websocket.close(code=4001)
+        return None
+
+    if not exists:
+        await websocket.send_text(json.dumps({"error": "invalid_token"}))
+        await websocket.close(code=4001)
+        return None
+
+    log.info("ws_auth", extra={"event": "ws_auth", "user": phone_hash(user_id)})
+    await websocket.send_text(json.dumps({"message": "authenticated"}))
+    return user_id
+
+
+async def _flush_pending(user_id: str, websocket: WebSocket) -> bool:
+    cursor = None
+    while True:
+        rows = await run_in_threadpool(mq.pending_batch, user_id, cursor, mq.BATCH_SIZE)
+        if not rows:
+            break
+        for row in rows:
+            wire = WSServerMessageFrame(
+                msg_id=row.msg_id,
+                from_=row.sender_phone,
+                ciphertext=row.ciphertext,
+                ts=_iso_utc(row.created_at),
+            ).model_dump_json(by_alias=True)
+            try:
+                await websocket.send_text(wire)
+            except Exception:
+                metrics.inc("push_failures")
+                log.warning(
+                    "ws_flush_push_failed",
+                    extra={"event": "ws_flush_push_failed", "user": phone_hash(user_id)},
+                )
+                return False
+        if len(rows) < mq.BATCH_SIZE:
+            break
+        last = rows[-1]
+        cursor = (last.created_at, last.id)
+
+    receipt_cursor = None
+    while True:
+        receipts = await run_in_threadpool(mq.receipts_batch, user_id, receipt_cursor, mq.BATCH_SIZE)
+        if not receipts:
+            break
+        pushed_ids: list[int] = []
+        failed = False
+        for item in receipts:
+            wire = WSServerDeliveredFrame(msg_id=item.msg_id, to=item.recipient_phone).model_dump_json()
+            try:
+                await websocket.send_text(wire)
+            except Exception:
+                metrics.inc("push_failures")
+                log.warning(
+                    "ws_receipt_push_failed",
+                    extra={"event": "ws_receipt_push_failed", "user": phone_hash(user_id)},
+                )
+                failed = True
+                break
+            pushed_ids.append(item.id)
+        if pushed_ids:
+            await run_in_threadpool(mq.delete_receipts_by_ids, user_id, pushed_ids)
+        if failed:
+            return False
+        if len(receipts) < mq.BATCH_SIZE:
+            break
+        last_r = receipts[-1]
+        receipt_cursor = (last_r.created_at, last_r.id)
+
+    return True
+
+
+async def _handle_send(user_id: str, frame: WSSendFrame, websocket: WebSocket) -> None:
+    try:
+        permitted = await run_in_threadpool(_contact_exists, user_id, frame.to)
+    except SQLAlchemyError:
+        log.exception("ws_contact_check_failed", extra={"event": "ws_contact_check_failed"})
+        await _send_error(websocket, "service_unavailable", frame.msg_id)
+        return
+
+    if not permitted:
+        metrics.inc("messages_rejected")
+        await _send_error(websocket, "not_permitted", frame.msg_id)
+        return
+
+    try:
+        # Sender identity always comes from verified JWT, never client input.
+        inserted, created_at = await run_in_threadpool(
+            mq.enqueue, user_id, frame.to, frame.msg_id, frame.ciphertext
+        )
+    except mq.QueueError as exc:
+        metrics.inc("messages_rejected")
+        log.warning(
+            "ws_enqueue_rejected",
+            extra={"event": "ws_enqueue_rejected", "code": exc.code, "user": phone_hash(user_id)},
+        )
+        await _send_error(websocket, exc.code, frame.msg_id)
+        return
+
+    try:
+        await websocket.send_text(WSServerSentFrame(msg_id=frame.msg_id).model_dump_json())
+    except Exception:
+        log.warning("ws_sent_ack_failed", extra={"event": "ws_sent_ack_failed", "user": phone_hash(user_id)})
+    if not inserted:
+        return
+
+    metrics.inc("messages_accepted")
+    wire = WSServerMessageFrame(
+        msg_id=frame.msg_id,
+        from_=user_id,
+        ciphertext=frame.ciphertext,
+        ts=_iso_utc(created_at),
+    ).model_dump_json(by_alias=True)
+    await manager.send_to_user(frame.to, wire)
+
+
+async def _handle_ack(user_id: str, frame: WSAckFrame) -> None:
+    deleted = await run_in_threadpool(mq.ack, user_id, frame.from_, frame.msg_id)
+    if not deleted:
+        return
+
+    metrics.inc("messages_delivered")
+    receipt_wire = WSServerDeliveredFrame(msg_id=frame.msg_id, to=user_id).model_dump_json()
+    sent_live = await manager.send_to_user(frame.from_, receipt_wire)
+    if not sent_live:
+        try:
+            await run_in_threadpool(mq.add_receipt, frame.from_, user_id, frame.msg_id)
+        except mq.QueueError as exc:
+            log.warning(
+                "ws_receipt_store_failed",
+                extra={"event": "ws_receipt_store_failed", "code": exc.code, "user": phone_hash(frame.from_)},
+            )
+
+
+def _check_origin(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    # Non-browser clients omit Origin; browsers always supply it on WS upgrades.
+    if origin is None:
+        return True
+    return origin in settings.allowed_origins
+
+
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    await websocket.accept()
+    if not _check_origin(websocket):
+        await websocket.close(code=4003)
+        return
+
+    try:
+        user_id = await asyncio.wait_for(_authenticate_socket(websocket), timeout=AUTH_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        try:
+            await websocket.send_text(json.dumps({"error": "auth_timeout"}))
+            await websocket.close(code=4001)
+        except Exception:
+            pass
+        metrics.inc("auth_failures")
+        return
+
+    if user_id is None:
+        metrics.inc("auth_failures")
+        return
+
+    metrics.inc("ws_connections")
+    bucket = TokenBucket(capacity=RATE_LIMIT_CAPACITY, refill_per_sec=RATE_LIMIT_REFILL)
+    consecutive_violations = 0
+
+    await manager.register(user_id, websocket)
+    try:
+        flushed = await _flush_pending(user_id, websocket)
+        if not flushed:
+            return
+        while True:
+            raw = await websocket.receive_text()
+
+            if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
+                metrics.inc("messages_rejected")
+                await _send_error(websocket, "message_too_large")
+                await websocket.close(code=1009)
+                return
+
+            if not bucket.consume():
+                consecutive_violations += 1
+                metrics.inc("ws_rate_limited")
+                await _send_error(websocket, "rate_limited")
+                if consecutive_violations >= MAX_CONSECUTIVE_VIOLATIONS:
+                    await websocket.close(code=1008)
+                    return
+                continue
+            consecutive_violations = 0
+
+            try:
+                frame = _CLIENT_FRAME_ADAPTER.validate_json(raw)
+            except (ValidationError, ValueError):
+                metrics.inc("messages_rejected")
+                await _send_error(websocket, "invalid_message")
+                continue
+
+            if isinstance(frame, WSSendFrame):
+                await _handle_send(user_id, frame, websocket)
+            elif isinstance(frame, WSAckFrame):
+                await _handle_ack(user_id, frame)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        manager.disconnect(user_id, websocket)

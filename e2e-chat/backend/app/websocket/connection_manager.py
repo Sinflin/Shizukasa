@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import abc
+import logging
 from fastapi import WebSocket
+
+import app.metrics as metrics
+from app.logging_config import phone_hash
+
+log = logging.getLogger("chat")
 
 
 class MessageBroker(abc.ABC):
@@ -43,5 +49,7 @@ class ConnectionManager(MessageBroker):
             await ws.send_text(message)
             return True
         except Exception:
+            metrics.inc("push_failures")
+            log.warning("ws_push_failed", extra={"event": "ws_push_failed", "user": phone_hash(user_id)})
             self.disconnect(user_id, ws)
             return False

@@ -1,6 +1,7 @@
 // Pure DOM rendering. No WebSocket or network logic lives here —
 // main.js calls these functions, this file only touches the DOM.
 
+const SVG_NS = "http://www.w3.org/2000/svg";
 const threadEl = document.getElementById("message-thread");
 const emptyStateEl = document.getElementById("empty-state");
 const connectionDot = document.getElementById("connection-dot");
@@ -8,14 +9,43 @@ const activeNameEl = document.getElementById("active-contact-name");
 const activeStatusEl = document.getElementById("active-contact-status");
 const sidebarEl = document.getElementById("sidebar");
 
+function createTickSvg(status) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.classList.add("tick");
+
+  if (status === "pending") {
+    svg.classList.add("tick-pending");
+    const circle = document.createElementNS(SVG_NS, "circle");
+    circle.setAttribute("cx", "12");
+    circle.setAttribute("cy", "12");
+    circle.setAttribute("r", "9");
+    const hand = document.createElementNS(SVG_NS, "polyline");
+    hand.setAttribute("points", "12 7 12 12 15 14");
+    svg.append(circle, hand);
+  } else if (status === "delivered") {
+    svg.classList.add("tick-double");
+    const p1 = document.createElementNS(SVG_NS, "polyline");
+    p1.setAttribute("points", "2 13 7 18 14 7");
+    const p2 = document.createElementNS(SVG_NS, "polyline");
+    p2.setAttribute("points", "9 13 14 18 22 7");
+    svg.append(p1, p2);
+  } else {
+    const p = document.createElementNS(SVG_NS, "polyline");
+    p.setAttribute("points", "4 13 9 18 20 7");
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
 // Appends one message bubble to the thread and scrolls to the bottom.
-// direction must be "incoming" or "outgoing" — matches the CSS classes
-// already styled in style.css (.message.incoming / .message.outgoing).
-export function renderMessage({ text, direction, time }) {
+// direction must be "incoming" or "outgoing".
+export function renderMessage({ msg_id, text, direction, time, status }) {
   if (emptyStateEl) emptyStateEl.style.display = "none";
 
   const wrapper = document.createElement("div");
   wrapper.className = `message ${direction}`;
+  if (msg_id) wrapper.dataset.msgId = msg_id;
 
   const bubble = document.createElement("span");
   bubble.className = "bubble";
@@ -25,11 +55,25 @@ export function renderMessage({ text, direction, time }) {
   meta.className = "meta";
   meta.textContent = time || currentTime();
 
+  if (direction === "outgoing" && status) {
+    meta.appendChild(createTickSvg(status));
+  }
+
   wrapper.appendChild(bubble);
   wrapper.appendChild(meta);
   threadEl.appendChild(wrapper);
 
   threadEl.scrollTop = threadEl.scrollHeight;
+}
+
+export function updateMessageStatus(msgId, status) {
+  const el = threadEl.querySelector(`.message.outgoing[data-msg-id="${CSS.escape(msgId)}"]`);
+  if (!el) return;
+  const meta = el.querySelector(".meta");
+  if (!meta) return;
+  const old = meta.querySelector(".tick");
+  if (old) old.remove();
+  meta.appendChild(createTickSvg(status));
 }
 
 export function clearThread() {

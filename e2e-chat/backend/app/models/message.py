@@ -1,5 +1,22 @@
-from sqlalchemy import Column, Index, String, Text, DateTime, ForeignKey, CheckConstraint, func
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+
 from app.database import Base
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class QueuedMessage(Base):
@@ -7,30 +24,34 @@ class QueuedMessage(Base):
 
     __tablename__ = "queued_messages"
     __table_args__ = (
-        CheckConstraint("length(payload) <= 8192", name="ck_payload_size"),
-        Index("ix_queue_recipient_created", "recipient_phone", "created_at"),
+        UniqueConstraint("sender_phone", "msg_id", name="uq_sender_msg_id"),
+        CheckConstraint("length(ciphertext) <= 8192", name="ck_ciphertext_size"),
+        Index("ix_queue_recipient_created", "recipient_phone", "created_at", "id"),
     )
 
-    sender_phone = Column(String(16), ForeignKey("users.phone_number"), primary_key=True)
-    id = Column(String(64), primary_key=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    msg_id = Column(String(36), nullable=False)
+    sender_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
     recipient_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
-    payload = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    ciphertext = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
 
 
-class PendingReceipt(Base):
-    """Delivered notice waiting for an offline sender. Deleted when the sender acks."""
+class Receipt(Base):
+    """Delivered notice waiting for an offline sender. Deleted once forwarded."""
 
-    __tablename__ = "pending_receipts"
+    __tablename__ = "receipts"
     __table_args__ = (
-        CheckConstraint("length(payload) <= 8192", name="ck_receipt_payload_size"),
-        Index("ix_receipt_sender_created", "sender_phone", "created_at"),
+        UniqueConstraint("sender_phone", "msg_id", name="uq_receipt_sender_msg"),
+        CheckConstraint("status = 'delivered'", name="ck_receipt_status"),
+        Index("ix_receipt_sender_created", "sender_phone", "created_at", "id"),
     )
 
-    sender_phone = Column(String(16), ForeignKey("users.phone_number"), primary_key=True)
-    id = Column(String(64), primary_key=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    msg_id = Column(String(36), nullable=False)
+    sender_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
     recipient_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
-    payload = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    status = Column(String(16), nullable=False, default="delivered")
+    created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)

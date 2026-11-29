@@ -3,31 +3,46 @@
 
 const NO_RECONNECT_CODES = new Set([4001, 4002, 4003, 1009]);
 
+const PERMANENT_ERROR_CODES = new Set([
+  "not_permitted",
+  "invalid_message",
+  "too_large",
+  "recipient_queue_full",
+  "unknown_recipient",
+]);
+
 const ERROR_MESSAGES = {
   rate_limited: "Sending too fast — slow down",
   not_permitted: "Cannot message this user — add as contact first",
-  message_too_large: "Message too large",
+  too_large: "Message too large",
   invalid_message: "Invalid message format",
+  recipient_queue_full: "Recipient's inbox is full",
+  unknown_recipient: "Recipient does not exist",
 };
 
+const MAX_PENDING = 100;
+const MAX_SEEN = 500;
+
 export class ChatSocket {
-  constructor(getAccessToken, onMessage, onStatusChange = null, onAuthFailure = null, onError = null) {
+  constructor(getAccessToken, { onMessage, onSent, onDelivered, onStatusChange, onAuthFailure, onError }) {
     this.getAccessToken = getAccessToken;
-    this.onMessage = onMessage;
-    this.onStatusChange = onStatusChange;
-    this.onAuthFailure = onAuthFailure;
-    this.onError = onError;
+    this.onMessage = onMessage || (() => {});
+    this.onSent = onSent || (() => {});
+    this.onDelivered = onDelivered || (() => {});
+    this.onStatusChange = onStatusChange || (() => {});
+    this.onAuthFailure = onAuthFailure || (() => {});
+    this.onError = onError || (() => {});
     this.socket = null;
     this.reconnectAttempts = 0;
     this.authenticated = false;
-    this.stopped = false; // set by disconnect(), an auth rejection, or a terminal close code
+    this.stopped = false;
+    this.pendingResend = new Map(); // msg_id -> {to, ciphertext}
+    this.seenIds = new Set();
   }
 
   connect() {
     if (this.stopped) return;
 
-    // When opened via file:// (double-clicking index.html) or on a dev
-    // server that isn't port 8000, point the socket at localhost:8000.
     let protocol;
     let host;
     if (location.protocol === "file:" || !location.hostname) {
@@ -38,7 +53,7 @@ export class ChatSocket {
       host = `${location.hostname}:8000`;
     }
 
-    if (this.onStatusChange) this.onStatusChange("connecting");
+    this.onStatusChange("connecting");
     this.authenticated = false;
 
     const sock = new WebSocket(`${protocol}://${host}/ws`);
@@ -55,46 +70,39 @@ export class ChatSocket {
       try {
         data = JSON.parse(event.data);
       } catch {
-        if (this.authenticated) this.onMessage(event.data);
         return;
       }
 
       if (!this.authenticated) {
         if (data.error) {
           console.error("[websocket] auth failed:", data.error);
-          this.stopped = true; // never retry with a token the server rejected
+          this.stopped = true;
           sock.close();
-          if (this.onAuthFailure) this.onAuthFailure(data.error);
+          this.onAuthFailure(data.error);
           return;
         }
         this.authenticated = true;
         this.reconnectAttempts = 0;
-        if (this.onStatusChange) this.onStatusChange("online");
+        this.onStatusChange("online");
+        this._flushPendingResends();
         return;
       }
 
-      if (data.error) {
-        const readable = ERROR_MESSAGES[data.error] || data.error;
-        console.warn("[websocket] server error:", data.error);
-        if (this.onError) this.onError(readable);
-        return;
-      }
-
-      this.onMessage(event.data);
+      this._routeFrame(data);
     };
 
     sock.onclose = (event) => {
-      if (this.socket !== sock) return; // a newer socket has taken over
-      if (this.onStatusChange) this.onStatusChange("offline");
+      if (this.socket !== sock) return;
+      this.onStatusChange("offline");
       if (NO_RECONNECT_CODES.has(event.code)) {
         const wasStopped = this.stopped;
         this.stopped = true;
         console.warn(`[websocket] closed (${event.code}) — not reconnecting`);
-        if (!wasStopped && event.code === 4001 && this.onAuthFailure) {
+        if (!wasStopped && event.code === 4001) {
           this.onAuthFailure("auth_closed");
-        } else if (event.code === 4003 && this.onError) {
+        } else if (event.code === 4003) {
           this.onError("Connection rejected");
-        } else if (event.code === 1009 && this.onError) {
+        } else if (event.code === 1009) {
           this.onError("Message too large — connection closed");
         }
         return;
@@ -105,6 +113,48 @@ export class ChatSocket {
     sock.onerror = (err) => {
       console.error("[websocket] error", err);
     };
+  }
+
+  _routeFrame(data) {
+    switch (data.type) {
+      case "message":
+        if (this.seenIds.has(data.msg_id)) return; // at-least-once dedup
+        if (this.seenIds.size >= MAX_SEEN) this.seenIds.clear();
+        this.seenIds.add(data.msg_id);
+        this.onMessage(data);
+        this._sendAck(data.msg_id, data.from);
+        break;
+      case "sent":
+        this.pendingResend.delete(data.msg_id);
+        this.onSent(data.msg_id);
+        break;
+      case "delivered":
+        this.pendingResend.delete(data.msg_id);
+        this.onDelivered(data.msg_id, data.to);
+        break;
+      case "error":
+        if (data.msg_id && PERMANENT_ERROR_CODES.has(data.code)) {
+          this.pendingResend.delete(data.msg_id);
+        }
+        this.onError(ERROR_MESSAGES[data.code] || data.code);
+        break;
+      default:
+        break;
+    }
+  }
+
+  _sendAck(msgId, from) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN && this.authenticated) {
+      this.socket.send(JSON.stringify({ type: "ack", msg_id: msgId, from }));
+    }
+  }
+
+  _flushPendingResends() {
+    for (const [msgId, { to, ciphertext }] of this.pendingResend) {
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        this.socket.send(JSON.stringify({ type: "send", msg_id: msgId, to, ciphertext }));
+      }
+    }
   }
 
   scheduleReconnect() {
@@ -118,13 +168,20 @@ export class ChatSocket {
     if (this.socket) this.socket.close();
   }
 
-  // Returns true if the message was sent, false otherwise.
-  send(to, message) {
+  // Returns the msg_id if queued for send, or null if the socket is not ready.
+  send(to, ciphertext) {
+    const msgId = crypto.randomUUID();
+    if (this.pendingResend.size >= MAX_PENDING) {
+      const oldest = this.pendingResend.keys().next().value;
+      this.pendingResend.delete(oldest);
+    }
+    this.pendingResend.set(msgId, { to, ciphertext });
+
     if (this.socket && this.socket.readyState === WebSocket.OPEN && this.authenticated) {
-      this.socket.send(JSON.stringify({ to, message }));
-      return true;
+      this.socket.send(JSON.stringify({ type: "send", msg_id: msgId, to, ciphertext }));
+      return msgId;
     }
     console.warn("[websocket] cannot send — socket not authenticated/open");
-    return false;
+    return msgId; // still return id — message will resend on reconnect
   }
 }

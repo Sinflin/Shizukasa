@@ -72,16 +72,23 @@ def test_ws_sender_from_jwt_and_rejects_invalid_messages(client):
         assert json.loads(ws_a.receive_text())["message"] == "authenticated"
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
 
-        ws_a.send_text(json.dumps({"to": "bad", "message": "hi"}))
-        assert "error" in json.loads(ws_a.receive_text())
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "bad1", "to": "bad", "ciphertext": "hi"}))
+        err = json.loads(ws_a.receive_text())
+        assert err["type"] == "error"
+        assert err["code"] == "invalid_message"
 
-        ws_a.send_text(json.dumps({"to": "+2222222222", "from": "+9999999999", "message": "hello"}))
+        ws_a.send_text(
+            json.dumps({"type": "send", "msg_id": "m1", "to": "+2222222222", "from": "+9999999999", "ciphertext": "hello"})
+        )
+        assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "m1"}
         delivered = json.loads(ws_b.receive_text())
+        assert delivered["type"] == "message"
+        assert delivered["msg_id"] == "m1"
         assert delivered["from"] == "+1111111111"
-        assert delivered["message"] == "hello"
+        assert delivered["ciphertext"] == "hello"
 
-        ws_a.send_text(json.dumps({"to": "+3333333333", "message": "nobody"}))
-        assert json.loads(ws_a.receive_text())["error"] == "not_permitted"
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "m2", "to": "+3333333333", "ciphertext": "nobody"}))
+        assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "not_permitted", "msg_id": "m2"}
 
 
 def test_offline_queue_drain_ack_and_receipts(client):
@@ -92,10 +99,8 @@ def test_offline_queue_drain_ack_and_receipts(client):
     with client.websocket_connect("/ws") as ws_a:
         ws_a.send_text(json.dumps({"token": tok_a}))
         assert json.loads(ws_a.receive_text())["message"] == "authenticated"
-        ws_a.send_text(json.dumps({"to": "+2222222222", "id": "m1", "message": "queued-msg"}))
-        # Synchronize with server loop before TestClient tears down the socket.
-        ws_a.send_text("{}")
-        assert "error" in json.loads(ws_a.receive_text())
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "m1", "to": "+2222222222", "ciphertext": "queued-msg"}))
+        assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "m1"}
 
     assert mq.queue_depth() == 1
     assert mq.ack("+1111111111", "+1111111111", "m1") is False
@@ -104,11 +109,20 @@ def test_offline_queue_drain_ack_and_receipts(client):
         ws_b.send_text(json.dumps({"token": tok_b}))
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
         msg = json.loads(ws_b.receive_text())
-        assert msg == {"from": "+1111111111", "id": "m1", "message": "queued-msg"}
+        assert msg["type"] == "message"
+        assert msg["msg_id"] == "m1"
+        assert msg["from"] == "+1111111111"
+        assert msg["ciphertext"] == "queued-msg"
+        assert mq.queue_depth() == 1
+
+        ws_b.send_text(json.dumps({"type": "ack", "msg_id": "m1", "from": "+1111111111"}))
+        ws_b.send_text("{}")
+        assert json.loads(ws_b.receive_text())["code"] == "invalid_message"
 
     assert mq.queue_depth() == 0
 
-    mq.add_receipt("+1111111111", "+2222222222", "m1", '{"status":"delivered"}')
-    assert mq.receipts_for("+1111111111") == ["m1"]
-    assert mq.delete_receipt("+1111111111", "m1") is True
-    assert mq.receipts_for("+1111111111") == []
+    receipts = mq.receipts_batch("+1111111111")
+    assert len(receipts) == 1
+    assert receipts[0].msg_id == "m1"
+    assert mq.delete_receipts_by_ids("+1111111111", [receipts[0].id]) == 1
+    assert mq.receipts_batch("+1111111111") == []

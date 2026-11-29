@@ -5,7 +5,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 import app.database as database
-import app.main as main_mod
+import app.websocket.chat_socket as chat_socket
 from app.config import Settings, _DEV_SECRET_SENTINEL
 from app.models.user import User
 
@@ -71,14 +71,17 @@ def test_stale_socket_cleanup_preserves_new_session(client):
             with client.websocket_connect("/ws") as ws_b:
                 ws_b.send_text(json.dumps({"token": tok_b}))
                 assert json.loads(ws_b.receive_text())["message"] == "authenticated"
-                ws_b.send_text(json.dumps({"to": "+1111111111", "message": "still-alive"}))
+                ws_b.send_text(
+                    json.dumps({"type": "send", "msg_id": "m-alive", "to": "+1111111111", "ciphertext": "still-alive"})
+                )
+                assert json.loads(ws_b.receive_text()) == {"type": "sent", "msg_id": "m-alive"}
                 delivered = json.loads(ws2.receive_text())
                 assert delivered["from"] == "+2222222222"
-                assert delivered["message"] == "still-alive"
+                assert delivered["ciphertext"] == "still-alive"
 
 
 def test_ws_handshake_timeout_closes_with_4001(client, monkeypatch):
-    monkeypatch.setattr(main_mod, "AUTH_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(chat_socket, "AUTH_TIMEOUT_SEC", 0.05)
     with client.websocket_connect("/ws") as ws:
         resp = json.loads(ws.receive_text())
         assert resp["error"] == "auth_timeout"
@@ -107,14 +110,14 @@ def test_ws_oversized_frame_closes_with_1009(client):
 
         ws.send_text("x" * 8193)
         resp = json.loads(ws.receive_text())
-        assert resp["error"] == "message_too_large"
+        assert resp == {"type": "error", "code": "message_too_large"}
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_text()
         assert exc.value.code == 1009
 
 
 def test_ws_rate_limit_drops_and_closes_after_5_violations(client, monkeypatch):
-    monkeypatch.setattr(main_mod, "RATE_LIMIT_REFILL", 0.0)
+    monkeypatch.setattr(chat_socket, "RATE_LIMIT_REFILL", 0.0)
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
     _add_contact(client, tok_a, "+2222222222")
@@ -125,16 +128,21 @@ def test_ws_rate_limit_drops_and_closes_after_5_violations(client, monkeypatch):
         assert json.loads(ws_a.receive_text())["message"] == "authenticated"
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
 
-        for i in range(main_mod.RATE_LIMIT_CAPACITY):
-            ws_a.send_text(json.dumps({"to": "+2222222222", "message": f"m{i}"}))
-            assert json.loads(ws_b.receive_text())["message"] == f"m{i}"
+        for i in range(chat_socket.RATE_LIMIT_CAPACITY):
+            ws_a.send_text(
+                json.dumps({"type": "send", "msg_id": f"m{i}", "to": "+2222222222", "ciphertext": f"m{i}"})
+            )
+            assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": f"m{i}"}
+            assert json.loads(ws_b.receive_text())["ciphertext"] == f"m{i}"
 
-        for _ in range(4):
-            ws_a.send_text(json.dumps({"to": "+2222222222", "message": "excess"}))
-            assert json.loads(ws_a.receive_text())["error"] == "rate_limited"
+        for i in range(4):
+            ws_a.send_text(
+                json.dumps({"type": "send", "msg_id": f"ex{i}", "to": "+2222222222", "ciphertext": "excess"})
+            )
+            assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "rate_limited"}
 
-        ws_a.send_text(json.dumps({"to": "+2222222222", "message": "final"}))
-        assert json.loads(ws_a.receive_text())["error"] == "rate_limited"
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "final", "to": "+2222222222", "ciphertext": "final"}))
+        assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "rate_limited"}
         with pytest.raises(WebSocketDisconnect) as exc:
             ws_a.receive_text()
         assert exc.value.code == 1008
@@ -150,17 +158,18 @@ def test_non_contact_send_rejected_without_enumeration(client):
         assert json.loads(ws_a.receive_text())["message"] == "authenticated"
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
 
-        ws_a.send_text(json.dumps({"to": "+2222222222", "message": "hi-b"}))
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc1", "to": "+2222222222", "ciphertext": "hi-b"}))
         err_existing = json.loads(ws_a.receive_text())
-        ws_a.send_text(json.dumps({"to": "+9999999999", "message": "hi-unknown"}))
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc2", "to": "+9999999999", "ciphertext": "hi-unknown"}))
         err_missing = json.loads(ws_a.receive_text())
-        assert err_existing == {"error": "not_permitted"}
-        assert err_missing == {"error": "not_permitted"}
+        assert err_existing["code"] == "not_permitted"
+        assert err_missing["code"] == "not_permitted"
 
         # Recipient adding sender permits sender to message recipient.
         _add_contact(client, tok_b, "+1111111111")
-        ws_a.send_text(json.dumps({"to": "+2222222222", "message": "now-ok"}))
-        assert json.loads(ws_b.receive_text())["message"] == "now-ok"
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc3", "to": "+2222222222", "ciphertext": "now-ok"}))
+        assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "nc3"}
+        assert json.loads(ws_b.receive_text())["ciphertext"] == "now-ok"
 
 
 def test_otp_lockout_prior_invalidation_and_env_omission(client, monkeypatch):
