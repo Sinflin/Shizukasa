@@ -198,7 +198,7 @@ ENV=dev
 SECRET_KEY=dev-only-secret-change-me
 ```
 
-> In non-`dev` environments (`ENV=prod`), startup fails unless `SECRET_KEY` is at least 32 characters and not the dev default. If upgrading from an earlier SQLite database schema, remove the old `e2e-chat/backend/chat_app.db` so updated tables (`queued_messages`, `receipts`) are created cleanly.
+> In non-`dev` environments (`ENV=prod`), startup fails unless `SECRET_KEY` is at least 32 characters and not the dev default. If upgrading from an earlier SQLite database schema, remove the old `e2e-chat/backend/chat_app.db` so updated tables (`users`, `queued_messages`, `receipts`) are created cleanly.
 
 ### Backend
 
@@ -289,7 +289,7 @@ bun run dev          # or npm run dev
 - **Backend:** Python, FastAPI, WebSockets, SQLAlchemy, Pydantic, pydantic-settings, python-jose, Uvicorn, pytest, httpx
 - **Frontend:** HTML, CSS, Vanilla ES Modules, Google Fonts
 - **Landing Site:** TanStack Start, React, TypeScript, Tailwind CSS v4, shadcn/ui, Vite, Bun
-- **Security (planned):** Web Crypto API, HKDF ratchet, IndexedDB
+- **Security:** Web Crypto API (ECDH P-256, HKDF-SHA256, AES-256-GCM), IndexedDB
 
 ---
 

@@ -143,7 +143,7 @@ def test_last_seen_round_5min_boundaries():
 
 def test_typing_relay_dropping_and_half_weight_rate_limit(client, monkeypatch):
     monkeypatch.setattr(chat_socket, "RATE_LIMIT_REFILL", 0.0)
-    monkeypatch.setattr(chat_socket, "RATE_LIMIT_CAPACITY", 2)
+    monkeypatch.setattr(chat_socket, "RATE_LIMIT_CAPACITY", 3)
 
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
@@ -174,12 +174,14 @@ def test_typing_relay_dropping_and_half_weight_rate_limit(client, monkeypatch):
         ws_a.send_text(json.dumps({"type": "typing", "to": "+2222222222", "state": "start"}))
         ws_a.send_text(json.dumps({"type": "typing", "to": "+3333333333", "state": "start"}))
         ws_a.send_text(json.dumps({"type": "typing", "to": "+4444444444", "state": "start"}))
+        ws_a.send_text("{}")
+        assert json.loads(ws_a.receive_text())["code"] == "invalid_message"
         ws_d.send_text(json.dumps({"type": "typing", "to": "+1111111111", "state": "start"}))
         ws_d.send_text("{}")
         assert json.loads(ws_d.receive_text())["code"] == "invalid_message"
         assert metrics.snapshot()["typing_dropped"] == 4
 
-        # Capacity 2 with 0.5 weight allows 4 typing frames total (3 spent above + 1 remaining).
+        # Capacity 3 minus (3 * 0.5 + 1.0) leaves 0.5 token -> 1 typing frame succeeds, next is rate_limited.
         with client.websocket_connect("/ws") as ws_b:
             _ws_auth(ws_b, tok_b)
             assert json.loads(ws_a.receive_text()) == {"type": "presence", "user": "+2222222222", "online": True}
