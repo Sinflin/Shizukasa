@@ -14,7 +14,8 @@ import app.database as database  # noqa: E402
 import app.main as main_mod  # noqa: E402
 import app.metrics as metrics  # noqa: E402
 from app.database import Base, get_db  # noqa: E402
-from app.routers import auth as auth_router, contact as contact_router  # noqa: E402
+from app.routers import auth as auth_router, contact as contact_router, users as users_router  # noqa: E402
+from app.websocket import chat_socket  # noqa: E402
 
 
 @pytest.fixture()
@@ -45,9 +46,11 @@ def client(tmp_path):
 
     main_mod.app.dependency_overrides[get_db] = override_get_db
     main_mod.manager.active_connections.clear()
+    chat_socket._last_seen_mem.clear()
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
     contact_router._add_contact_limiter.reset()
+    users_router._key_upload_limiter.reset()
     metrics.reset()
 
     with TestClient(main_mod.app) as c:
@@ -55,9 +58,11 @@ def client(tmp_path):
 
     main_mod.app.dependency_overrides.clear()
     main_mod.manager.active_connections.clear()
+    chat_socket._last_seen_mem.clear()
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
     contact_router._add_contact_limiter.reset()
+    users_router._key_upload_limiter.reset()
     metrics.reset()
     database.engine = orig_engine
     database.SessionLocal = orig_session

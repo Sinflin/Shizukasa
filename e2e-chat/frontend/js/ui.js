@@ -8,6 +8,16 @@ const connectionDot = document.getElementById("connection-dot");
 const activeNameEl = document.getElementById("active-contact-name");
 const activeStatusEl = document.getElementById("active-contact-status");
 const sidebarEl = document.getElementById("sidebar");
+const headerE2eeEl = document.getElementById("header-e2ee");
+const verifyBtnEl = document.getElementById("verify-key-btn");
+const keyBannerEl = document.getElementById("key-change-banner");
+const keyBannerTextEl = document.getElementById("key-change-text");
+const storageNoticeEl = document.getElementById("storage-notice");
+const presenceToggleEl = document.getElementById("presence-toggle-btn");
+const verifyDialogEl = document.getElementById("verify-dialog");
+const verifyPeerEl = document.getElementById("verify-peer-phone");
+const verifyStateEl = document.getElementById("verify-status-badge");
+const verifyDigitsEl = document.getElementById("verify-safety-number");
 
 function createTickSvg(status) {
   const svg = document.createElementNS(SVG_NS, "svg");
@@ -38,8 +48,6 @@ function createTickSvg(status) {
   return svg;
 }
 
-// Appends one message bubble to the thread and scrolls to the bottom.
-// direction must be "incoming" or "outgoing".
 export function renderMessage({ msg_id, text, direction, time, status }) {
   if (emptyStateEl) emptyStateEl.style.display = "none";
 
@@ -86,13 +94,14 @@ export function clearThread() {
   }
 }
 
-// Toggles the header dot + status text.
 export function setConnectionStatus(status) {
+  if (getActiveUserId()) return;
   if (typeof status === "boolean") {
     status = status ? "online" : "offline";
   }
 
   if (connectionDot) {
+    connectionDot.classList.remove("hidden");
     connectionDot.classList.toggle("online", status === "online");
     connectionDot.classList.toggle("offline", status === "offline");
   }
@@ -108,14 +117,111 @@ export function setConnectionStatus(status) {
   }
 }
 
+function formatLastSeen(isoStr) {
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function setPeerPresenceHeader({ online, lastSeen, typing }) {
+  if (!activeStatusEl || !connectionDot) return;
+  if (typing) {
+    connectionDot.classList.add("hidden");
+    activeStatusEl.textContent = "typing…";
+    return;
+  }
+  if (online) {
+    connectionDot.classList.remove("hidden", "offline");
+    connectionDot.classList.add("online");
+    activeStatusEl.textContent = "Online";
+    return;
+  }
+  if (lastSeen) {
+    const formatted = formatLastSeen(lastSeen);
+    connectionDot.classList.remove("hidden", "online");
+    connectionDot.classList.add("offline");
+    activeStatusEl.textContent = formatted ? `Last seen ${formatted}` : "";
+    return;
+  }
+  connectionDot.classList.remove("online", "offline");
+  connectionDot.classList.add("hidden");
+  activeStatusEl.textContent = "";
+}
+
+export function setContactOnline(userId, online) {
+  const item = findConversationItem(userId);
+  if (!item) return;
+  const dot = item.querySelector(".presence-dot");
+  if (dot) dot.classList.toggle("online", !!online);
+}
+
+export function clearAllPresenceDots() {
+  document.querySelectorAll(".presence-dot").forEach((dot) => dot.classList.remove("online"));
+}
+
 export function setActiveContactName(name) {
   if (activeNameEl) {
     activeNameEl.textContent = name;
   }
 }
 
-// Reads which sidebar conversation is currently marked .active and
-// returns its data-user-id — this is who chat.send() will target.
+export function setE2eeHeader(visible, verified = false) {
+  if (headerE2eeEl) {
+    headerE2eeEl.classList.toggle("hidden", !visible);
+  }
+  if (verifyBtnEl) {
+    verifyBtnEl.textContent = verified ? "Verified" : "Verify";
+    verifyBtnEl.classList.toggle("verified", !!verified);
+  }
+}
+
+export function showKeyChangeBanner(peerPhone) {
+  if (!keyBannerEl || !keyBannerTextEl) return;
+  keyBannerTextEl.textContent = `Security key for ${peerPhone} changed. Sending is paused until you accept the new key.`;
+  keyBannerEl.classList.remove("hidden");
+}
+
+export function hideKeyChangeBanner() {
+  if (keyBannerEl) keyBannerEl.classList.add("hidden");
+}
+
+export function showStorageNotice() {
+  if (storageNoticeEl) storageNoticeEl.classList.remove("hidden");
+}
+
+export function hideStorageNotice() {
+  if (storageNoticeEl) storageNoticeEl.classList.add("hidden");
+}
+
+export function setPresenceToggleLabel(visibility) {
+  if (presenceToggleEl) {
+    presenceToggleEl.textContent = visibility === "nobody" ? "Presence: Nobody" : "Presence: Contacts";
+  }
+}
+
+export function openVerifyDialog(peerPhone, safetyDigits, verified) {
+  if (!verifyDialogEl) return;
+  if (verifyPeerEl) verifyPeerEl.textContent = `Contact: ${peerPhone}`;
+  if (verifyStateEl) verifyStateEl.textContent = verified ? "Status: Verified" : "Status: Not yet verified";
+  if (verifyDigitsEl) {
+    verifyDigitsEl.textContent = safetyDigits.replace(/(.{5})/g, "$1 ").trim();
+  }
+  if (typeof verifyDialogEl.showModal === "function") {
+    verifyDialogEl.showModal();
+  } else {
+    verifyDialogEl.setAttribute("open", "");
+  }
+}
+
+export function closeVerifyDialog() {
+  if (!verifyDialogEl) return;
+  if (typeof verifyDialogEl.close === "function") {
+    verifyDialogEl.close();
+  } else {
+    verifyDialogEl.removeAttribute("open");
+  }
+}
+
 export function getActiveUserId() {
   const activeItem = document.querySelector(".conversation-item.active");
   return activeItem ? activeItem.dataset.userId : null;
@@ -157,6 +263,7 @@ export function setSidebarVisibleMobile(visible) {
 export function currentTime() {
   return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
+
 // ---------- Contact list rendering ----------
 const contactListEl = document.getElementById("conversation-list");
 const contactsEmptyEl = document.getElementById("contacts-empty");
@@ -175,8 +282,6 @@ function refreshContactsEmpty() {
   }
 }
 
-// Adds one sidebar entry (no-op if it exists). The phone number is both the
-// display name and the data-user-id used as the send target.
 export function addConversationItem(userId) {
   if (findConversationItem(userId)) return;
 
@@ -194,9 +299,14 @@ export function addConversationItem(userId) {
   const top = document.createElement("span");
   top.className = "convo-top";
 
+  const nameWrap = document.createElement("span");
   const name = document.createElement("span");
   name.className = "convo-name";
   name.textContent = userId; // textContent, never innerHTML
+  const presenceDot = document.createElement("span");
+  presenceDot.className = "presence-dot";
+  presenceDot.setAttribute("aria-hidden", "true");
+  nameWrap.append(name, presenceDot);
 
   const time = document.createElement("span");
   time.className = "convo-time";
@@ -204,7 +314,7 @@ export function addConversationItem(userId) {
   const preview = document.createElement("span");
   preview.className = "convo-preview";
 
-  top.append(name, time);
+  top.append(nameWrap, time);
   main.append(top, preview);
   li.append(avatar, main);
   contactListEl.appendChild(li);

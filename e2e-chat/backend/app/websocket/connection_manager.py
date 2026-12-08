@@ -17,7 +17,10 @@ class MessageBroker(abc.ABC):
     async def register(self, user_id: str, websocket: WebSocket) -> None: ...
 
     @abc.abstractmethod
-    def disconnect(self, user_id: str, websocket: WebSocket) -> None: ...
+    def disconnect(self, user_id: str, websocket: WebSocket) -> bool: ...
+
+    @abc.abstractmethod
+    def is_online(self, user_id: str) -> bool: ...
 
     @abc.abstractmethod
     async def send_to_user(self, user_id: str, message: str) -> bool: ...
@@ -36,10 +39,15 @@ class ConnectionManager(MessageBroker):
                 pass
         self.active_connections[user_id] = websocket
 
-    def disconnect(self, user_id: str, websocket: WebSocket) -> None:
+    def disconnect(self, user_id: str, websocket: WebSocket) -> bool:
         # Only remove OUR socket — a newer login may already have replaced it.
         if self.active_connections.get(user_id) is websocket:
             del self.active_connections[user_id]
+            return True
+        return False
+
+    def is_online(self, user_id: str) -> bool:
+        return user_id in self.active_connections
 
     async def send_to_user(self, user_id: str, message: str) -> bool:
         ws = self.active_connections.get(user_id)

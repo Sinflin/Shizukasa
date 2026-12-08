@@ -24,11 +24,16 @@ const MAX_PENDING = 100;
 const MAX_SEEN = 500;
 
 export class ChatSocket {
-  constructor(getAccessToken, { onMessage, onSent, onDelivered, onStatusChange, onAuthFailure, onError }) {
+  constructor(
+    getAccessToken,
+    { onMessage, onSent, onDelivered, onPresence, onTyping, onStatusChange, onAuthFailure, onError }
+  ) {
     this.getAccessToken = getAccessToken;
     this.onMessage = onMessage || (() => {});
     this.onSent = onSent || (() => {});
     this.onDelivered = onDelivered || (() => {});
+    this.onPresence = onPresence || (() => {});
+    this.onTyping = onTyping || (() => {});
     this.onStatusChange = onStatusChange || (() => {});
     this.onAuthFailure = onAuthFailure || (() => {});
     this.onError = onError || (() => {});
@@ -36,7 +41,7 @@ export class ChatSocket {
     this.reconnectAttempts = 0;
     this.authenticated = false;
     this.stopped = false;
-    this.pendingResend = new Map(); // msg_id -> {to, ciphertext}
+    this.pendingResend = new Map();
     this.seenIds = new Set();
   }
 
@@ -132,6 +137,12 @@ export class ChatSocket {
         this.pendingResend.delete(data.msg_id);
         this.onDelivered(data.msg_id, data.to);
         break;
+      case "presence":
+        this.onPresence(data);
+        break;
+      case "typing":
+        this.onTyping(data);
+        break;
       case "error":
         if (data.msg_id && PERMANENT_ERROR_CODES.has(data.code)) {
           this.pendingResend.delete(data.msg_id);
@@ -157,6 +168,18 @@ export class ChatSocket {
     }
   }
 
+  sendTyping(to, state) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN && this.authenticated) {
+      this.socket.send(JSON.stringify({ type: "typing", to, state }));
+    }
+  }
+
+  requestPresence() {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN && this.authenticated) {
+      this.socket.send(JSON.stringify({ type: "presence_sub" }));
+    }
+  }
+
   scheduleReconnect() {
     const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 10000);
     this.reconnectAttempts += 1;
@@ -168,7 +191,6 @@ export class ChatSocket {
     if (this.socket) this.socket.close();
   }
 
-  // Returns the msg_id if queued for send, or null if the socket is not ready.
   send(to, ciphertext) {
     const msgId = crypto.randomUUID();
     if (this.pendingResend.size >= MAX_PENDING) {
@@ -182,6 +204,6 @@ export class ChatSocket {
       return msgId;
     }
     console.warn("[websocket] cannot send — socket not authenticated/open");
-    return msgId; // still return id — message will resend on reconnect
+    return msgId;
   }
 }

@@ -17,7 +17,7 @@ from app.config import settings
 from app.database import Base, engine
 from app.logging_config import configure_logging
 from app.models import contact as _contact_models, message as _message_models, otp as _otp_models, token as _token_models, user as _user_models  # noqa: F401
-from app.routers import auth, chat, contact
+from app.routers import auth, chat, contact, users
 from app.services import message_queue as mq
 from app.websocket.chat_socket import manager, websocket_endpoint  # noqa: F401
 
@@ -73,6 +73,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(contact.router)
 app.include_router(chat.router)
+app.include_router(users.router)
 app.add_api_websocket_route("/ws", websocket_endpoint)
 
 

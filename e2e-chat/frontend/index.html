@@ -73,7 +73,11 @@
     <ul class="conversation-list" id="conversation-list"></ul>
 
     <div class="sidebar-foot">
-      <button class="logout-btn" id="logout-btn">Logout</button>
+      <div class="foot-actions">
+        <button class="logout-btn" id="logout-btn">Logout</button>
+        <button type="button" class="foot-btn" id="presence-toggle-btn">Presence: Contacts</button>
+        <button type="button" class="foot-btn" id="reset-keys-btn">Reset keys</button>
+      </div>
       <span class="foot-line">Good conversations, better people.</span>
     </div>
   </aside>
@@ -96,8 +100,29 @@
         </span>
       </span>
 
+      <div class="header-e2ee hidden" id="header-e2ee">
+        <span class="e2ee-badge">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+          <span>End-to-end encrypted</span>
+        </span>
+        <button type="button" class="verify-btn" id="verify-key-btn">Verify</button>
+      </div>
+
       <span class="header-jp" aria-hidden="true">同じ空の下で、<br>どこにいても。</span>
     </header>
+
+    <div class="storage-notice hidden" id="storage-notice" role="status">
+      <span>Keys and message history live in this browser only — clearing browser data deletes them.</span>
+      <button type="button" class="notice-btn" id="dismiss-storage-notice">Dismiss</button>
+    </div>
+
+    <div class="key-warning hidden" id="key-change-banner" role="alert">
+      <span id="key-change-text"></span>
+      <div class="key-warning-actions">
+        <button type="button" class="warning-accept-btn" id="accept-new-key-btn">Accept new key</button>
+        <button type="button" class="warning-cancel-btn" id="cancel-new-key-btn">Cancel</button>
+      </div>
+    </div>
 
     <div class="thread-body" id="message-thread">
       <div class="empty-state" id="empty-state">
@@ -163,6 +188,17 @@
     </form>
   </div>
 </div>
+
+<dialog class="verify-dialog" id="verify-dialog" aria-labelledby="verify-dialog-title">
+  <h2 id="verify-dialog-title">Verify safety number</h2>
+  <p class="verify-peer" id="verify-peer-phone"></p>
+  <p class="verify-state" id="verify-status-badge"></p>
+  <pre class="verify-digits" id="verify-safety-number"></pre>
+  <div class="verify-actions">
+    <button type="button" class="login-btn" id="mark-verified-btn">Mark as verified</button>
+    <button type="button" class="logout-btn" id="close-verify-btn">Close</button>
+  </div>
+</dialog>
 
 <script type="module" src="js/main.js"></script>
 </body>

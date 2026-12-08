@@ -11,5 +11,5 @@ class Contact(Base):
 
     id = Column(String, primary_key=True)
     owner_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False, index=True)
-    contact_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
+    contact_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False, index=True)
     added_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

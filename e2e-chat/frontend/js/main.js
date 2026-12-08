@@ -4,17 +4,50 @@ import {
   verifyOtp,
   refreshAccessToken,
   getAccessToken,
+  getStoredPhoneNumber,
   isLoggedIn,
   clearSession,
   logout,
 } from "./auth.js";
 import { fetchContacts, addContact } from "./contacts.js";
 import {
+  generateIdentity,
+  exportPublic,
+  importPeerPublic,
+  deriveSession,
+  encryptMessage,
+  decryptMessage,
+  fingerprint,
+  safetyNumber,
+} from "./crypto.js";
+import {
+  getIdentity,
+  saveIdentity,
+  getPeer,
+  savePeer,
+  getSession,
+  saveSession,
+  acceptPeerKeyReset,
+  clearAllKeyStores,
+} from "./keystore.js";
+import { uploadPublicKey, fetchPeerKey, getMySettings, updateMySettings } from "./users.js";
+import {
   renderMessage,
   updateMessageStatus,
   clearThread,
   setConnectionStatus,
+  setPeerPresenceHeader,
+  setContactOnline,
+  clearAllPresenceDots,
   setActiveContactName,
+  setE2eeHeader,
+  showKeyChangeBanner,
+  hideKeyChangeBanner,
+  showStorageNotice,
+  hideStorageNotice,
+  setPresenceToggleLabel,
+  openVerifyDialog,
+  closeVerifyDialog,
   getActiveUserId,
   setActiveConversation,
   updateSidebarPreview,
@@ -26,10 +59,26 @@ import {
   showToast,
 } from "./ui.js";
 
+const MAX_PLAINTEXT_BYTES = 4096;
+const MAX_CIPHERTEXT_CHARS = 7500;
+const TYPING_THROTTLE_MS = 3000;
+const TYPING_CLEAR_MS = 5000;
+const STORAGE_NOTICE_KEY = "shizukasa_key_notice_seen";
+
 const messageStore = {}; // per-peer history, in memory only
+const peerKeyCache = new Map();
+const blockedPeers = new Map();
+const presenceStore = {};
+const typingTimers = {};
+const peerLocks = new Map();
+
+let identityCache = null;
+let currentVisibility = "contacts";
 let chat = null;
 let pendingPhoneNumber = "";
 let recoveringAuth = false;
+let verifyTargetPhone = null;
+let lastTypingState = { to: null, at: 0, active: false };
 
 // ---------- DOM refs ----------
 const loginOverlay = document.getElementById("login-overlay");
@@ -51,18 +100,121 @@ const addContactForm = document.getElementById("add-contact-form");
 const addContactInput = document.getElementById("add-contact-input");
 const addContactError = document.getElementById("add-contact-error");
 const logoutBtn = document.getElementById("logout-btn");
+const presenceToggleBtn = document.getElementById("presence-toggle-btn");
+const resetKeysBtn = document.getElementById("reset-keys-btn");
+const verifyKeyBtn = document.getElementById("verify-key-btn");
+const acceptNewKeyBtn = document.getElementById("accept-new-key-btn");
+const cancelNewKeyBtn = document.getElementById("cancel-new-key-btn");
+const markVerifiedBtn = document.getElementById("mark-verified-btn");
+const closeVerifyBtn = document.getElementById("close-verify-btn");
+const dismissStorageNoticeBtn = document.getElementById("dismiss-storage-notice");
 
 function isSessionError(err) {
   return err.message.startsWith("Session expired") || err.message === "Not authenticated";
 }
 
+function withPeerLock(peer, fn) {
+  const prev = peerLocks.get(peer) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.catch(() => {});
+  peerLocks.set(peer, cleanup);
+  return next;
+}
+
+// ---------- Identity & E2EE sessions ----------
+async function ensureIdentity() {
+  const myPhone = getStoredPhoneNumber();
+  if (!myPhone) throw new Error("Not authenticated");
+  if (identityCache) return identityCache;
+
+  let stored = await getIdentity(myPhone);
+  if (!stored) {
+    const kp = await generateIdentity();
+    const pubB64 = await exportPublic(kp.publicKey);
+    const uploaded = await uploadPublicKey(pubB64);
+    stored = {
+      publicKey: kp.publicKey,
+      privateKey: kp.privateKey,
+      publicB64: pubB64,
+      keyVersion: uploaded.key_version,
+    };
+    await saveIdentity(myPhone, stored);
+    if (!localStorage.getItem(STORAGE_NOTICE_KEY)) {
+      showStorageNotice();
+    }
+  }
+  identityCache = stored;
+  return stored;
+}
+
+async function ensurePeerSession(peerPhone, { forceRefreshKey = false } = {}) {
+  const myPhone = getStoredPhoneNumber();
+  const identity = await ensureIdentity();
+
+  let keyInfo = !forceRefreshKey ? peerKeyCache.get(peerPhone) : null;
+  if (!keyInfo) {
+    keyInfo = await fetchPeerKey(peerPhone);
+    peerKeyCache.set(peerPhone, keyInfo);
+  }
+
+  const fp = await fingerprint(keyInfo.public_key);
+  let storedPeer = await getPeer(myPhone, peerPhone);
+
+  if (!storedPeer) {
+    storedPeer = {
+      phone: peerPhone,
+      fingerprint: fp,
+      publicB64: keyInfo.public_key,
+      keyVersion: keyInfo.key_version,
+      verified: false,
+    };
+    await savePeer(myPhone, storedPeer);
+    blockedPeers.delete(peerPhone);
+  } else if (storedPeer.fingerprint !== fp) {
+    blockedPeers.set(peerPhone, {
+      newPublicB64: keyInfo.public_key,
+      newKeyVersion: keyInfo.key_version,
+      newFingerprint: fp,
+    });
+    if (getActiveUserId() === peerPhone) {
+      showKeyChangeBanner(peerPhone);
+    }
+    return null;
+  } else {
+    blockedPeers.delete(peerPhone);
+  }
+
+  let session = await getSession(myPhone, peerPhone);
+  if (!session) {
+    const peerPubKey = await importPeerPublic(keyInfo.public_key);
+    session = await deriveSession(identity.privateKey, peerPubKey, myPhone, peerPhone);
+    await saveSession(myPhone, { peer: peerPhone, ...session });
+  }
+  return { session, peer: storedPeer };
+}
+
 // ---------- Login flow ----------
+function clearInMemoryState() {
+  Object.keys(messageStore).forEach((k) => delete messageStore[k]);
+  Object.keys(presenceStore).forEach((k) => delete presenceStore[k]);
+  Object.values(typingTimers).forEach((t) => clearTimeout(t));
+  Object.keys(typingTimers).forEach((k) => delete typingTimers[k]);
+  peerKeyCache.clear();
+  blockedPeers.clear();
+  peerLocks.clear();
+  identityCache = null;
+  lastTypingState = { to: null, at: 0, active: false };
+}
+
 function showLogin() {
   if (chat) chat.disconnect();
   chat = null;
-  Object.keys(messageStore).forEach((k) => delete messageStore[k]);
+  clearInMemoryState();
   clearConversationList();
   clearThread();
+  setE2eeHeader(false, false);
+  hideKeyChangeBanner();
+  hideStorageNotice();
   setActiveContactName("Select a conversation");
   loginOverlay.classList.remove("hidden");
   otpForm.classList.add("hidden");
@@ -117,7 +269,7 @@ if (logoutBtn) {
   });
 }
 
-// ---------- Socket + contacts ----------
+// ---------- Socket + contacts + settings ----------
 function connectSocket() {
   const prevPending = chat ? chat.pendingResend : null;
   if (chat) chat.disconnect();
@@ -125,6 +277,8 @@ function connectSocket() {
     onMessage: handleIncoming,
     onSent: handleSent,
     onDelivered: handleDelivered,
+    onPresence: handlePresence,
+    onTyping: handleTyping,
     onStatusChange: setConnectionStatus,
     onAuthFailure: handleAuthFailure,
     onError: (msg) => showToast(msg),
@@ -164,10 +318,209 @@ async function loadContacts() {
   }
 }
 
-function startChat() {
+async function loadSettings() {
+  try {
+    const data = await getMySettings();
+    currentVisibility = data.presence_visibility;
+    setPresenceToggleLabel(currentVisibility);
+  } catch (err) {
+    console.error("[main] failed to load settings:", err);
+  }
+}
+
+async function startChat() {
   setActiveContactName("Select a conversation");
+  setE2eeHeader(false, false);
+  hideKeyChangeBanner();
+  try {
+    await ensureIdentity();
+  } catch (err) {
+    showToast(err.message || "Key setup failed");
+  }
   connectSocket();
   loadContacts();
+  loadSettings();
+}
+
+// ---------- Presence & Typing ----------
+function refreshActivePresenceHeader(userId) {
+  if (getActiveUserId() !== userId) return;
+  const state = presenceStore[userId] || { online: false, lastSeen: null, typing: false };
+  setPeerPresenceHeader(state);
+}
+
+function handlePresence(data) {
+  if (!data.user) return;
+  const prev = presenceStore[data.user] || { online: false, lastSeen: null, typing: false };
+  presenceStore[data.user] = {
+    online: !!data.online,
+    lastSeen: data.last_seen || (data.online ? null : prev.lastSeen),
+    typing: data.online ? prev.typing : false,
+  };
+  setContactOnline(data.user, !!data.online);
+  refreshActivePresenceHeader(data.user);
+}
+
+function handleTyping(data) {
+  const from = data.from;
+  if (!from) return;
+  if (typingTimers[from]) {
+    clearTimeout(typingTimers[from]);
+    delete typingTimers[from];
+  }
+  const prev = presenceStore[from] || { online: true, lastSeen: null, typing: false };
+  if (data.state === "start") {
+    presenceStore[from] = { ...prev, typing: true };
+    typingTimers[from] = setTimeout(() => {
+      if (presenceStore[from]) presenceStore[from].typing = false;
+      delete typingTimers[from];
+      refreshActivePresenceHeader(from);
+    }, TYPING_CLEAR_MS);
+  } else {
+    presenceStore[from] = { ...prev, typing: false };
+  }
+  refreshActivePresenceHeader(from);
+}
+
+function sendTypingStopIfActive() {
+  if (chat && lastTypingState.active && lastTypingState.to) {
+    chat.sendTyping(lastTypingState.to, "stop");
+  }
+  lastTypingState = { to: null, at: 0, active: false };
+}
+
+input.addEventListener("input", () => {
+  const to = getActiveUserId();
+  if (!to || !chat) return;
+  const now = Date.now();
+  if (lastTypingState.to !== to || !lastTypingState.active || now - lastTypingState.at >= TYPING_THROTTLE_MS) {
+    chat.sendTyping(to, "start");
+    lastTypingState = { to, at: now, active: true };
+  }
+});
+
+input.addEventListener("blur", () => {
+  sendTypingStopIfActive();
+});
+
+if (presenceToggleBtn) {
+  presenceToggleBtn.addEventListener("click", async () => {
+    const nextVis = currentVisibility === "contacts" ? "nobody" : "contacts";
+    try {
+      const updated = await updateMySettings(nextVis);
+      currentVisibility = updated.presence_visibility;
+      setPresenceToggleLabel(currentVisibility);
+      if (currentVisibility === "nobody") {
+        Object.keys(presenceStore).forEach((k) => delete presenceStore[k]);
+        clearAllPresenceDots();
+        const active = getActiveUserId();
+        if (active) setPeerPresenceHeader({ online: false, lastSeen: null, typing: false });
+      } else if (chat) {
+        chat.requestPresence();
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+// ---------- Key management UI actions ----------
+if (acceptNewKeyBtn) {
+  acceptNewKeyBtn.addEventListener("click", async () => {
+    const peerPhone = getActiveUserId();
+    const pending = peerPhone ? blockedPeers.get(peerPhone) : null;
+    if (!peerPhone || !pending) return;
+    const myPhone = getStoredPhoneNumber();
+    await withPeerLock(peerPhone, async () => {
+      await acceptPeerKeyReset(myPhone, {
+        phone: peerPhone,
+        fingerprint: pending.newFingerprint,
+        publicB64: pending.newPublicB64,
+        keyVersion: pending.newKeyVersion,
+        verified: false,
+      });
+      blockedPeers.delete(peerPhone);
+      hideKeyChangeBanner();
+      setE2eeHeader(true, false);
+      showToast(`Accepted new security key for ${peerPhone}`);
+    });
+  });
+}
+
+if (cancelNewKeyBtn) {
+  cancelNewKeyBtn.addEventListener("click", () => {
+    hideKeyChangeBanner();
+  });
+}
+
+if (verifyKeyBtn) {
+  verifyKeyBtn.addEventListener("click", async () => {
+    const peerPhone = getActiveUserId();
+    if (!peerPhone) return;
+    try {
+      const myPhone = getStoredPhoneNumber();
+      const identity = await ensureIdentity();
+      const ctx = await withPeerLock(peerPhone, () => ensurePeerSession(peerPhone, { forceRefreshKey: true }));
+      if (!ctx) {
+        showToast("Accept or resolve the key change first");
+        return;
+      }
+      const digits = await safetyNumber(myPhone, identity.publicB64, peerPhone, ctx.peer.publicB64);
+      verifyTargetPhone = peerPhone;
+      openVerifyDialog(peerPhone, digits, ctx.peer.verified);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+if (markVerifiedBtn) {
+  markVerifiedBtn.addEventListener("click", async () => {
+    if (!verifyTargetPhone) return;
+    const myPhone = getStoredPhoneNumber();
+    const target = verifyTargetPhone;
+    await withPeerLock(target, async () => {
+      const peer = await getPeer(myPhone, target);
+      if (peer) {
+        await savePeer(myPhone, { ...peer, verified: true });
+      }
+      if (getActiveUserId() === target) setE2eeHeader(true, true);
+      closeVerifyDialog();
+      showToast(`Marked ${target} as verified`);
+    });
+  });
+}
+
+if (closeVerifyBtn) {
+  closeVerifyBtn.addEventListener("click", () => closeVerifyDialog());
+}
+
+if (resetKeysBtn) {
+  resetKeysBtn.addEventListener("click", async () => {
+    const myPhone = getStoredPhoneNumber();
+    if (!myPhone) return;
+    try {
+      identityCache = null;
+      peerKeyCache.clear();
+      blockedPeers.clear();
+      await clearAllKeyStores(myPhone);
+      await ensureIdentity();
+      const active = getActiveUserId();
+      if (active) {
+        await withPeerLock(active, () => ensurePeerSession(active, { forceRefreshKey: true }));
+      }
+      showToast("Device encryption keys reset");
+    } catch (err) {
+      showToast(err.message || "Failed to reset keys");
+    }
+  });
+}
+
+if (dismissStorageNoticeBtn) {
+  dismissStorageNoticeBtn.addEventListener("click", () => {
+    localStorage.setItem(STORAGE_NOTICE_KEY, "1");
+    hideStorageNotice();
+  });
 }
 
 // ---------- Add contact ----------
@@ -181,6 +534,7 @@ addContactForm.addEventListener("submit", async (e) => {
     const contact = await addContact(phone);
     addConversationItem(contact.contact_phone_number);
     addContactInput.value = "";
+    if (chat) chat.requestPresence();
   } catch (err) {
     addContactError.textContent = err.message;
     if (isSessionError(err)) {
@@ -191,7 +545,7 @@ addContactForm.addEventListener("submit", async (e) => {
 });
 
 // ---------- Chat UI (listeners bound once, at load) ----------
-form.addEventListener("submit", (e) => {
+form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = input.value.trim();
   if (!text || !chat) return;
@@ -202,17 +556,52 @@ form.addEventListener("submit", (e) => {
     return;
   }
 
-  const timeStr = currentTime();
-  const msgId = chat.send(to, text);
+  if (new TextEncoder().encode(text).length > MAX_PLAINTEXT_BYTES) {
+    showToast("Message is too long (max 4096 bytes)");
+    return;
+  }
 
-  if (!messageStore[to]) messageStore[to] = [];
-  const msgObj = { msg_id: msgId, text, direction: "outgoing", time: timeStr, status: "pending" };
-  messageStore[to].push(msgObj);
+  sendTypingStopIfActive();
 
-  if (getActiveUserId() === to) renderMessage(msgObj);
-  updateSidebarPreview(to, text, timeStr);
-  input.value = "";
-  input.focus();
+  try {
+    await withPeerLock(to, async () => {
+      if (blockedPeers.has(to)) {
+        showKeyChangeBanner(to);
+        showToast("Sending blocked — review key change warning");
+        return;
+      }
+
+      const myPhone = getStoredPhoneNumber();
+      const ctx = await ensurePeerSession(to, { forceRefreshKey: false });
+      if (!ctx) {
+        showToast("Sending blocked — peer security key changed");
+        return;
+      }
+
+      const { ciphertext, nextSession } = await encryptMessage(ctx.session, text, myPhone, to);
+      if (ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+        showToast("Encrypted payload exceeds server limit");
+        return;
+      }
+
+      // Persist advanced send chain before putting frame on the wire so counter is never reused.
+      await saveSession(myPhone, { peer: to, ...nextSession });
+
+      const timeStr = currentTime();
+      const msgId = chat.send(to, ciphertext);
+
+      if (!messageStore[to]) messageStore[to] = [];
+      const msgObj = { msg_id: msgId, text, direction: "outgoing", time: timeStr, status: "pending" };
+      messageStore[to].push(msgObj);
+
+      if (getActiveUserId() === to) renderMessage(msgObj);
+      updateSidebarPreview(to, text, timeStr);
+      input.value = "";
+      input.focus();
+    });
+  } catch (err) {
+    showToast(err.message || "Failed to encrypt message");
+  }
 });
 
 function handleSent(msgId) {
@@ -247,23 +636,42 @@ function formatTimestamp(ts) {
 
 function handleIncoming(data) {
   const senderId = data.from;
-  const messageText = data.ciphertext;
+  const payload = data.ciphertext;
   const timeStr = formatTimestamp(data.ts);
-  if (!senderId || !messageText) return;
+  if (!senderId || !payload) return;
 
   addConversationItem(senderId);
 
-  if (!messageStore[senderId]) messageStore[senderId] = [];
-  const msgObj = { msg_id: data.msg_id, text: messageText, direction: "incoming", time: timeStr };
-  messageStore[senderId].push(msgObj);
+  withPeerLock(senderId, async () => {
+    let displayText;
+    try {
+      const myPhone = getStoredPhoneNumber();
+      const ctx = await ensurePeerSession(senderId, { forceRefreshKey: true });
+      if (!ctx) {
+        displayText = "Could not decrypt this message";
+      } else {
+        const { plaintext, nextSession } = await decryptMessage(ctx.session, payload, senderId, myPhone);
+        await saveSession(myPhone, { peer: senderId, ...nextSession });
+        displayText = plaintext;
+      }
+    } catch {
+      displayText = "Could not decrypt this message";
+    }
 
-  if (getActiveUserId() === senderId) renderMessage(msgObj);
-  updateSidebarPreview(senderId, messageText, timeStr);
+    if (!messageStore[senderId]) messageStore[senderId] = [];
+    const msgObj = { msg_id: data.msg_id, text: displayText, direction: "incoming", time: timeStr };
+    messageStore[senderId].push(msgObj);
+
+    if (getActiveUserId() === senderId) renderMessage(msgObj);
+    updateSidebarPreview(senderId, displayText, timeStr);
+  });
 }
 
-conversationList.addEventListener("click", (e) => {
+conversationList.addEventListener("click", async (e) => {
   const item = e.target.closest(".conversation-item");
   if (!item) return;
+
+  sendTypingStopIfActive();
 
   const userId = item.dataset.userId;
   const name = item.querySelector(".convo-name")?.textContent || userId;
@@ -272,6 +680,20 @@ conversationList.addEventListener("click", (e) => {
   setActiveContactName(name);
   loadConversationThread(userId);
   setSidebarVisibleMobile(false);
+  refreshActivePresenceHeader(userId);
+  hideKeyChangeBanner();
+  setE2eeHeader(true, false);
+
+  try {
+    const ctx = await withPeerLock(userId, () => ensurePeerSession(userId, { forceRefreshKey: true }));
+    if (getActiveUserId() === userId && ctx) {
+      setE2eeHeader(true, ctx.peer.verified);
+    }
+  } catch (err) {
+    if (getActiveUserId() === userId) {
+      showToast(err.message);
+    }
+  }
 });
 
 if (searchInput) {

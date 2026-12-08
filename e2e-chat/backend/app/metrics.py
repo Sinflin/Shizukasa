@@ -16,6 +16,8 @@ _counters: dict[str, int] = {
     "messages_delivered": 0,
     "purge_rows": 0,
     "push_failures": 0,
+    "presence_events_sent": 0,
+    "typing_dropped": 0,
 }
 _depth_cache: tuple[int, float] | None = None
 

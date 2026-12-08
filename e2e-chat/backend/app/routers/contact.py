@@ -1,6 +1,7 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ from app.schemas.contact import AddContactRequest, ContactResponse
 router = APIRouter(prefix="/contacts", tags=["contacts"])
 log = logging.getLogger("chat")
 
+MAX_CONTACTS_PER_USER = 200
 _add_contact_limiter = SlidingWindowLimiter(limit=10, window_seconds=60)
 
 
@@ -30,6 +32,20 @@ def add_contact(
     # Generic 404 matches unknown numbers to prevent phone-number enumeration.
     if payload.contact_phone_number == current_user.phone_number:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cannot add contact")
+
+    try:
+        # Cap per-user contacts to bound O(deg) presence fan-out on connect/disconnect.
+        existing_count = (
+            db.query(func.count(Contact.id))
+            .filter(Contact.owner_phone == current_user.phone_number)
+            .scalar()
+        ) or 0
+    except SQLAlchemyError:
+        log.exception("contact_count_failed", extra={"event": "contact_count_failed", "user": phone_hash(current_user.phone_number)})
+        raise HTTPException(status_code=500, detail="Failed to add contact")
+
+    if existing_count >= MAX_CONTACTS_PER_USER:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Contact limit reached")
 
     contact_id = f"{current_user.phone_number}:{payload.contact_phone_number}"
     contact = Contact(

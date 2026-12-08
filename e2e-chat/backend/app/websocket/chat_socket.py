@@ -11,6 +11,7 @@ from jose import JWTError
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
 
 import app.database as database
 import app.metrics as metrics
@@ -23,11 +24,15 @@ from app.schemas.message import (
     WSAckFrame,
     WSAuthPayload,
     WSClientFrame,
+    WSPresenceSubFrame,
     WSSendFrame,
     WSServerDeliveredFrame,
     WSServerErrorFrame,
     WSServerMessageFrame,
+    WSServerPresenceFrame,
     WSServerSentFrame,
+    WSServerTypingFrame,
+    WSTypingFrame,
 )
 from app.services import message_queue as mq
 from app.services.jwt_handler import decode_token
@@ -43,6 +48,7 @@ MAX_CONSECUTIVE_VIOLATIONS = 5
 
 _CLIENT_FRAME_ADAPTER = TypeAdapter(WSClientFrame)
 manager = ConnectionManager()
+_last_seen_mem: dict[str, datetime] = {}
 
 
 def _user_exists(phone_number: str) -> bool:
@@ -71,10 +77,114 @@ def _contact_exists(sender: str, recipient: str) -> bool:
         db.close()
 
 
+def _get_presence_context(user_id: str) -> tuple[str | None, list[tuple[str, str, datetime | None]]]:
+    db = database.SessionLocal()
+    try:
+        me = db.get(User, user_id)
+        if me is None or me.presence_visibility != "contacts":
+            return (me.presence_visibility if me else None), []
+        c1 = aliased(Contact)
+        c2 = aliased(Contact)
+        rows = (
+            db.query(User.phone_number, User.presence_visibility, User.last_seen)
+            .join(c1, c1.contact_phone == User.phone_number)
+            .join(c2, (c2.owner_phone == User.phone_number) & (c2.contact_phone == user_id))
+            .filter(c1.owner_phone == user_id)
+            .all()
+        )
+        return me.presence_visibility, [(p, v, ls) for p, v, ls in rows]
+    except SQLAlchemyError:
+        log.exception("presence_context_failed", extra={"event": "presence_context_failed", "user": phone_hash(user_id)})
+        return None, []
+    finally:
+        db.close()
+
+
+def _get_mutual_contact_peers(user_id: str) -> list[tuple[str, str]]:
+    db = database.SessionLocal()
+    try:
+        c1 = aliased(Contact)
+        c2 = aliased(Contact)
+        rows = (
+            db.query(User.phone_number, User.presence_visibility)
+            .join(c1, c1.contact_phone == User.phone_number)
+            .join(c2, (c2.owner_phone == User.phone_number) & (c2.contact_phone == user_id))
+            .filter(c1.owner_phone == user_id)
+            .all()
+        )
+        return [(p, v) for p, v in rows]
+    except SQLAlchemyError:
+        log.exception("presence_peers_failed", extra={"event": "presence_peers_failed", "user": phone_hash(user_id)})
+        return []
+    finally:
+        db.close()
+
+
+def _can_relay_typing(sender: str, recipient: str) -> bool:
+    db = database.SessionLocal()
+    try:
+        c1 = db.query(Contact.id).filter(Contact.owner_phone == sender, Contact.contact_phone == recipient).first()
+        if c1 is None:
+            return False
+        c2 = db.query(Contact.id).filter(Contact.owner_phone == recipient, Contact.contact_phone == sender).first()
+        if c2 is None:
+            return False
+        users = (
+            db.query(User.phone_number, User.presence_visibility)
+            .filter(User.phone_number.in_([sender, recipient]))
+            .all()
+        )
+        return len(users) == 2 and all(vis == "contacts" for _, vis in users)
+    except SQLAlchemyError:
+        log.exception("typing_perm_failed", extra={"event": "typing_perm_failed", "user": phone_hash(sender)})
+        return False
+    finally:
+        db.close()
+
+
+def _record_disconnect_and_get_peers(user_id: str, now: datetime) -> tuple[str | None, list[tuple[str, str]]]:
+    db = database.SessionLocal()
+    try:
+        me = db.get(User, user_id)
+        if me is None:
+            return None, []
+        me.last_seen = now
+        vis = me.presence_visibility
+        peers: list[tuple[str, str]] = []
+        if vis == "contacts":
+            c1 = aliased(Contact)
+            c2 = aliased(Contact)
+            rows = (
+                db.query(User.phone_number, User.presence_visibility)
+                .join(c1, c1.contact_phone == User.phone_number)
+                .join(c2, (c2.owner_phone == User.phone_number) & (c2.contact_phone == user_id))
+                .filter(c1.owner_phone == user_id)
+                .all()
+            )
+            peers = [(p, v) for p, v in rows]
+        db.commit()
+        return vis, peers
+    except SQLAlchemyError:
+        db.rollback()
+        log.exception("last_seen_update_failed", extra={"event": "last_seen_update_failed", "user": phone_hash(user_id)})
+        return None, []
+    finally:
+        db.close()
+
+
 def _iso_utc(dt: datetime) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
+
+
+def _round_5min(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    epoch = int(dt.timestamp())
+    # Round to nearest 300s boundary so last_seen exposes coarse intervals only.
+    rounded = ((epoch + 150) // 300) * 300
+    return datetime.fromtimestamp(rounded, tz=timezone.utc)
 
 
 async def _send_error(websocket: WebSocket, code: str, msg_id: str | None = None) -> None:
@@ -184,6 +294,57 @@ async def _flush_pending(user_id: str, websocket: WebSocket) -> bool:
     return True
 
 
+async def _send_presence_snapshot(user_id: str, websocket: WebSocket) -> bool:
+    self_vis, peers = await run_in_threadpool(_get_presence_context, user_id)
+    if self_vis != "contacts":
+        return True
+    for peer_phone, peer_vis, db_last_seen in peers:
+        if peer_vis != "contacts":
+            continue
+        if manager.is_online(peer_phone):
+            wire = WSServerPresenceFrame(user=peer_phone, online=True).model_dump_json(exclude_none=True)
+        else:
+            ls = _last_seen_mem.get(peer_phone) or db_last_seen
+            ls_iso = _iso_utc(_round_5min(ls)) if ls is not None else None
+            wire = WSServerPresenceFrame(user=peer_phone, online=False, last_seen=ls_iso).model_dump_json(
+                exclude_none=True
+            )
+        try:
+            await websocket.send_text(wire)
+            metrics.inc("presence_events_sent")
+        except Exception:
+            log.warning("ws_presence_snap_failed", extra={"event": "ws_presence_snap_failed", "user": phone_hash(user_id)})
+            return False
+    return True
+
+
+async def _broadcast_presence(user_id: str, online: bool, last_seen: datetime | None = None) -> None:
+    self_vis, peers = await run_in_threadpool(_get_presence_context, user_id)
+    if self_vis != "contacts":
+        return
+    ls_iso = _iso_utc(_round_5min(last_seen)) if (not online and last_seen is not None) else None
+    wire = WSServerPresenceFrame(user=user_id, online=online, last_seen=ls_iso).model_dump_json(exclude_none=True)
+    for peer_phone, peer_vis, _ in peers:
+        if peer_vis == "contacts" and manager.is_online(peer_phone):
+            if await manager.send_to_user(peer_phone, wire):
+                metrics.inc("presence_events_sent")
+
+
+async def notify_visibility_change(user_id: str, new_visibility: str) -> None:
+    if new_visibility == "nobody":
+        peers = await run_in_threadpool(_get_mutual_contact_peers, user_id)
+        wire = WSServerPresenceFrame(user=user_id, online=False).model_dump_json(exclude_none=True)
+        for peer_phone, peer_vis in peers:
+            if peer_vis == "contacts" and manager.is_online(peer_phone):
+                if await manager.send_to_user(peer_phone, wire):
+                    metrics.inc("presence_events_sent")
+    elif manager.is_online(user_id):
+        await _broadcast_presence(user_id, online=True)
+        ws = manager.active_connections.get(user_id)
+        if ws is not None:
+            await _send_presence_snapshot(user_id, ws)
+
+
 async def _handle_send(user_id: str, frame: WSSendFrame, websocket: WebSocket) -> None:
     try:
         permitted = await run_in_threadpool(_contact_exists, user_id, frame.to)
@@ -246,6 +407,19 @@ async def _handle_ack(user_id: str, frame: WSAckFrame) -> None:
             )
 
 
+async def _handle_typing(user_id: str, frame: WSTypingFrame) -> None:
+    if not manager.is_online(frame.to):
+        metrics.inc("typing_dropped")
+        return
+    allowed = await run_in_threadpool(_can_relay_typing, user_id, frame.to)
+    if not allowed:
+        metrics.inc("typing_dropped")
+        return
+    wire = WSServerTypingFrame(from_=user_id, state=frame.state).model_dump_json(by_alias=True)
+    if not await manager.send_to_user(frame.to, wire):
+        metrics.inc("typing_dropped")
+
+
 def _check_origin(websocket: WebSocket) -> bool:
     origin = websocket.headers.get("origin")
     # Non-browser clients omit Origin; browsers always supply it on WS upgrades.
@@ -284,6 +458,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         flushed = await _flush_pending(user_id, websocket)
         if not flushed:
             return
+        await _send_presence_snapshot(user_id, websocket)
+        await _broadcast_presence(user_id, online=True)
+
         while True:
             raw = await websocket.receive_text()
 
@@ -293,7 +470,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 await websocket.close(code=1009)
                 return
 
-            if not bucket.consume():
+            try:
+                frame = _CLIENT_FRAME_ADAPTER.validate_json(raw)
+                cost = 0.5 if isinstance(frame, WSTypingFrame) else 1.0
+            except (ValidationError, ValueError):
+                frame = None
+                cost = 1.0
+
+            if not bucket.consume(cost):
                 consecutive_violations += 1
                 metrics.inc("ws_rate_limited")
                 await _send_error(websocket, "rate_limited")
@@ -303,9 +487,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 continue
             consecutive_violations = 0
 
-            try:
-                frame = _CLIENT_FRAME_ADAPTER.validate_json(raw)
-            except (ValidationError, ValueError):
+            if frame is None:
                 metrics.inc("messages_rejected")
                 await _send_error(websocket, "invalid_message")
                 continue
@@ -314,7 +496,22 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 await _handle_send(user_id, frame, websocket)
             elif isinstance(frame, WSAckFrame):
                 await _handle_ack(user_id, frame)
-    except WebSocketDisconnect:
+            elif isinstance(frame, WSTypingFrame):
+                await _handle_typing(user_id, frame)
+            elif isinstance(frame, WSPresenceSubFrame):
+                await _send_presence_snapshot(user_id, websocket)
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
-        manager.disconnect(user_id, websocket)
+        if manager.disconnect(user_id, websocket):
+            now = datetime.now(timezone.utc)
+            _last_seen_mem[user_id] = now
+            self_vis, peers = await run_in_threadpool(_record_disconnect_and_get_peers, user_id, now)
+            if self_vis == "contacts":
+                wire = WSServerPresenceFrame(
+                    user=user_id, online=False, last_seen=_iso_utc(_round_5min(now))
+                ).model_dump_json(exclude_none=True)
+                for peer_phone, peer_vis in peers:
+                    if peer_vis == "contacts" and manager.is_online(peer_phone):
+                        if await manager.send_to_user(peer_phone, wire):
+                            metrics.inc("presence_events_sent")

@@ -17,7 +17,7 @@ class WSSendFrame(BaseModel):
     type: Literal["send"]
     msg_id: str = Field(..., min_length=1, max_length=36, pattern=MSG_ID_PATTERN)
     to: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
-    ciphertext: str = Field(..., min_length=1, max_length=4096)
+    ciphertext: str = Field(..., min_length=1, max_length=7500)
 
 
 class WSAckFrame(BaseModel):
@@ -28,7 +28,20 @@ class WSAckFrame(BaseModel):
     from_: str = Field(..., alias="from", min_length=4, max_length=15, pattern=PHONE_PATTERN)
 
 
-WSClientFrame = Annotated[WSSendFrame | WSAckFrame, Field(discriminator="type")]
+class WSTypingFrame(BaseModel):
+    type: Literal["typing"]
+    to: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
+    state: Literal["start", "stop"]
+
+
+class WSPresenceSubFrame(BaseModel):
+    type: Literal["presence_sub"]
+
+
+WSClientFrame = Annotated[
+    WSSendFrame | WSAckFrame | WSTypingFrame | WSPresenceSubFrame,
+    Field(discriminator="type"),
+]
 
 
 class WSServerMessageFrame(BaseModel):
@@ -50,6 +63,21 @@ class WSServerDeliveredFrame(BaseModel):
     type: Literal["delivered"] = "delivered"
     msg_id: str
     to: str
+
+
+class WSServerPresenceFrame(BaseModel):
+    type: Literal["presence"] = "presence"
+    user: str
+    online: bool
+    last_seen: str | None = None
+
+
+class WSServerTypingFrame(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    type: Literal["typing"] = "typing"
+    from_: str = Field(..., alias="from")
+    state: Literal["start", "stop"]
 
 
 class WSServerErrorFrame(BaseModel):
