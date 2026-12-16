@@ -17,6 +17,7 @@ import {
   deriveSession,
   encryptMessage,
   decryptMessage,
+  classifyDecryptError,
   fingerprint,
   safetyNumber,
 } from "./crypto.js";
@@ -69,6 +70,7 @@ const STORAGE_NOTICE_KEY = "shizukasa_key_notice_seen";
 const messageStore = {}; // per-peer history, in memory only
 const peerKeyCache = new Map();
 const blockedPeers = new Map();
+const retryToastPeers = new Set(); // peers already shown the "will retry" toast this outage
 const presenceStore = {};
 const typingTimers = {};
 const peerLocks = new Map();
@@ -202,6 +204,7 @@ function clearInMemoryState() {
   Object.keys(typingTimers).forEach((k) => delete typingTimers[k]);
   peerKeyCache.clear();
   blockedPeers.clear();
+  retryToastPeers.clear();
   peerLocks.clear();
   identityCache = null;
   lastTypingState = { to: null, at: 0, active: false };
@@ -636,36 +639,67 @@ function formatTimestamp(ts) {
     : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function handleIncoming(data) {
+// A redelivery-triggering failure (storage/network/TOFU block) should not nag
+// the user once per message; one toast per peer per outage is enough. Cleared
+// again when a later message from that peer decrypts fine.
+function notifyRetryOncePerPeer(peerPhone) {
+  if (retryToastPeers.has(peerPhone)) return;
+  retryToastPeers.add(peerPhone);
+  showToast(`Couldn't process a message from ${peerPhone} — it will retry`);
+}
+
+async function handleIncoming(data) {
   const senderId = data.from;
   const payload = data.ciphertext;
   const timeStr = formatTimestamp(data.ts);
-  if (!senderId || !payload) return;
+  if (!senderId || !payload) return "permanent_fail";
 
   addConversationItem(senderId);
 
-  withPeerLock(senderId, async () => {
+  // The returned outcome controls whether the socket acks the server's queued
+  // row ("ok"/"permanent_fail") or leaves it for redelivery ("retry").
+  return withPeerLock(senderId, async () => {
     let displayText;
+    let outcome;
     try {
       const myPhone = getStoredPhoneNumber();
       const ctx = await ensurePeerSession(senderId, { forceRefreshKey: true });
       if (!ctx) {
-        displayText = "Could not decrypt this message";
-      } else {
-        const { plaintext, nextSession } = await decryptMessage(ctx.session, payload, senderId, myPhone);
-        await saveSession(myPhone, { peer: senderId, ...nextSession });
-        displayText = plaintext;
+        // Peer key changed (TOFU block): the message is redelivered after the
+        // user accepts the new key, so render nothing and do not ack.
+        notifyRetryOncePerPeer(senderId);
+        return "retry";
       }
-    } catch {
-      displayText = "Could not decrypt this message";
+      const { plaintext, nextSession } = await decryptMessage(ctx.session, payload, senderId, myPhone);
+      // Persist the advanced receive chain BEFORE reporting success so the
+      // ack is only sent once the state survives a tab close.
+      await saveSession(myPhone, { peer: senderId, ...nextSession });
+      displayText = plaintext;
+      outcome = "ok";
+    } catch (err) {
+      if (classifyDecryptError(err) === "permanent_fail") {
+        displayText = "Could not decrypt this message";
+        outcome = "permanent_fail";
+      } else {
+        // Transient failure (IndexedDB, network, ...) — keep the row queued.
+        notifyRetryOncePerPeer(senderId);
+        return "retry";
+      }
     }
 
-    if (!messageStore[senderId]) messageStore[senderId] = [];
-    const msgObj = { msg_id: data.msg_id, text: displayText, direction: "incoming", time: timeStr };
-    messageStore[senderId].push(msgObj);
+    if (outcome === "ok") retryToastPeers.delete(senderId);
 
-    if (getActiveUserId() === senderId) renderMessage(msgObj);
-    updateSidebarPreview(senderId, displayText, timeStr);
+    // Belt and braces on top of the socket's seenIds/inFlight dedup: render
+    // each msg_id exactly once, but still report the decrypt outcome above.
+    if (!messageStore[senderId]) messageStore[senderId] = [];
+    if (!messageStore[senderId].some((m) => m.msg_id === data.msg_id)) {
+      const msgObj = { msg_id: data.msg_id, text: displayText, direction: "incoming", time: timeStr };
+      messageStore[senderId].push(msgObj);
+
+      if (getActiveUserId() === senderId) renderMessage(msgObj);
+      updateSidebarPreview(senderId, displayText, timeStr);
+    }
+    return outcome;
   });
 }
 

@@ -43,6 +43,7 @@ export class ChatSocket {
     this.stopped = false;
     this.pendingResend = new Map();
     this.seenIds = new Set();
+    this.inFlight = new Set(); // msg_ids currently being processed by onMessage
   }
 
   connect() {
@@ -123,11 +124,26 @@ export class ChatSocket {
   _routeFrame(data) {
     switch (data.type) {
       case "message":
-        if (this.seenIds.has(data.msg_id)) return; // at-least-once dedup
-        if (this.seenIds.size >= MAX_SEEN) this.seenIds.clear();
-        this.seenIds.add(data.msg_id);
-        this.onMessage(data);
-        this._sendAck(data.msg_id, data.from);
+        if (this.seenIds.has(data.msg_id) || this.inFlight.has(data.msg_id)) return; // at-least-once dedup
+        this.inFlight.add(data.msg_id);
+        // The ack is deferred until onMessage reports the frame was fully
+        // handled ("ok": decrypted AND persisted) or is permanently
+        // undecryptable ("permanent_fail": render placeholder, ack anyway so
+        // the queue is not poisoned). On "retry" — or a thrown error — nothing
+        // is acked or remembered and the server redelivers on a later connect.
+        // Invoking the handler inside the chain also converts synchronous
+        // throws into rejections so inFlight is always cleaned up.
+        Promise.resolve()
+          .then(() => this.onMessage(data))
+          .then((result) => {
+            if (result === "ok" || result === "permanent_fail") {
+              if (this.seenIds.size >= MAX_SEEN) this.seenIds.clear();
+              this.seenIds.add(data.msg_id);
+              this._sendAck(data.msg_id, data.from);
+            }
+          })
+          .catch(() => {})
+          .finally(() => this.inFlight.delete(data.msg_id));
         break;
       case "sent":
         this.pendingResend.delete(data.msg_id);

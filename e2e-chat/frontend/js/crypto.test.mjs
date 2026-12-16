@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  classifyDecryptError,
   decryptMessage,
   deriveSession,
   encryptMessage,
@@ -96,6 +97,66 @@ test("tampered ciphertext and AAD mismatch fail AES-GCM without advancing chain"
   // Valid message still decrypts because failed GCM calls did not mutate sessB.
   const d0 = await decryptMessage(sessB, e0.ciphertext, ALICE, BOB);
   assert.equal(d0.plaintext, "secret");
+});
+
+test("classifyDecryptError: the four explicit protocol failures are permanent", () => {
+  assert.equal(classifyDecryptError(new Error("Encrypted payload too short")), "permanent_fail");
+  assert.equal(classifyDecryptError(new Error("Unsupported payload version")), "permanent_fail");
+  assert.equal(classifyDecryptError(new Error("Replayed or expired counter")), "permanent_fail");
+  assert.equal(classifyDecryptError(new Error("Message counter gap too large")), "permanent_fail");
+});
+
+test("classifyDecryptError: GCM auth failures (OperationError) are permanent", () => {
+  // Cross-realm-safe: matched by the string name, not instanceof.
+  assert.equal(classifyDecryptError({ name: "OperationError" }), "permanent_fail");
+  assert.equal(
+    classifyDecryptError({ name: "OperationError", message: "The operation failed for an operation-specific reason" }),
+    "permanent_fail"
+  );
+  if (typeof DOMException === "function") {
+    assert.equal(classifyDecryptError(new DOMException("bad GCM tag", "OperationError")), "permanent_fail");
+  }
+});
+
+test("classifyDecryptError: real tampered-ciphertext decrypt failures classify as permanent", async () => {
+  const { sessA, sessB } = await setupPair();
+  const e0 = await encryptMessage(sessA, "secret", ALICE, BOB);
+
+  const bytes = Buffer.from(e0.ciphertext, "base64");
+  bytes[bytes.length - 1] ^= 0xff;
+
+  await assert.rejects(
+    () => decryptMessage(sessB, bytes.toString("base64"), ALICE, BOB),
+    (err) => classifyDecryptError(err) === "permanent_fail"
+  );
+});
+
+test("classifyDecryptError: storage and network style failures are retryable", () => {
+  assert.equal(classifyDecryptError(new Error("IndexedDB transaction aborted")), "retry");
+  assert.equal(classifyDecryptError(new TypeError("fetch failed")), "retry");
+  assert.equal(classifyDecryptError(new Error("Failed to fetch")), "retry");
+});
+
+test("classifyDecryptError: other DOMException names are retryable", () => {
+  if (typeof DOMException === "function") {
+    assert.equal(classifyDecryptError(new DOMException("store closed", "InvalidStateError")), "retry");
+  } else {
+    assert.equal(classifyDecryptError({ name: "InvalidStateError", message: "store closed" }), "retry");
+  }
+  assert.equal(classifyDecryptError({ name: "DataError", message: "quota exceeded" }), "retry");
+});
+
+test("classifyDecryptError: permanent messages must match exactly", () => {
+  assert.equal(classifyDecryptError(new Error("Encrypted payload too short!")), "retry");
+  assert.equal(classifyDecryptError(new Error("unsupported payload version")), "retry");
+  assert.equal(classifyDecryptError(new Error("Message counter gap too large (overflow)")), "retry");
+  assert.equal(classifyDecryptError(new Error("")), "retry");
+});
+
+test("classifyDecryptError: null and undefined are retryable, not crashes", () => {
+  assert.equal(classifyDecryptError(null), "retry");
+  assert.equal(classifyDecryptError(undefined), "retry");
+  assert.equal(classifyDecryptError({}), "retry");
 });
 
 test("fingerprint and safety number are deterministic and symmetric", async () => {

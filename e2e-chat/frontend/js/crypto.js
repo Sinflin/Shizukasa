@@ -3,6 +3,13 @@ const MAX_COUNTER_GAP = 1000;
 const PAYLOAD_VERSION = 1;
 const SAFETY_ITERATIONS = 512;
 
+const PERMANENT_DECRYPT_MESSAGES = new Set([
+  "Encrypted payload too short",
+  "Unsupported payload version",
+  "Replayed or expired counter",
+  "Message counter gap too large",
+]);
+
 const te = new TextEncoder();
 const td = new TextDecoder("utf-8", { fatal: true });
 
@@ -222,6 +229,21 @@ export async function decryptMessage(session, payloadB64, senderPhone, recipient
   } finally {
     if (targetKey instanceof Uint8Array) targetKey.fill(0);
   }
+}
+
+// Pure decision helper for the ack-before-decrypt flow: returns "permanent_fail"
+// when re-delivering the same ciphertext can never succeed, and "retry" when a
+// later redelivery might (storage/network/TOFU hiccups — the server keeps the
+// queued row and resends on the next connect). AES-GCM auth failures surface
+// as a DOMException with name "OperationError". Deliberately string-compares
+// instead of using instanceof so it works cross-realm and under node:test.
+export function classifyDecryptError(err) {
+  if (!err) return "retry";
+  if (err.name === "OperationError") return "permanent_fail";
+  if (typeof err.message === "string" && PERMANENT_DECRYPT_MESSAGES.has(err.message)) {
+    return "permanent_fail";
+  }
+  return "retry";
 }
 
 export async function fingerprint(pubB64OrBytes) {
