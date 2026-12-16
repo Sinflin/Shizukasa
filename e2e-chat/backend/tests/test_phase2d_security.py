@@ -191,9 +191,17 @@ def test_otp_lockout_prior_invalidation_and_env_omission(client, monkeypatch):
     assert locked.status_code == 429
 
     monkeypatch.setattr("app.routers.auth.settings.env", "prod")
+    # In prod the OTP is no longer echoed and an SMS provider is required;
+    # without SMS_PROVIDER configured the stub fails closed with 503.
     r_prod = client.post("/auth/request-otp", json={"phone_number": "+12223334444"})
-    assert r_prod.status_code == 200
+    assert r_prod.status_code == 503
     assert "otp_dev_only" not in r_prod.json()
+
+    # With a provider configured, the request succeeds and still omits the code.
+    monkeypatch.setattr("app.routers.auth.settings.sms_provider", "stub")
+    r_prod2 = client.post("/auth/request-otp", json={"phone_number": "+12223334444"})
+    assert r_prod2.status_code == 200
+    assert "otp_dev_only" not in r_prod2.json()
 
 
 def test_otp_request_rate_limits(client):

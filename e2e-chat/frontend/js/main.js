@@ -31,6 +31,7 @@ import {
   clearAllKeyStores,
 } from "./keystore.js";
 import { uploadPublicKey, fetchPeerKey, getMySettings, updateMySettings } from "./users.js";
+import { normalizePhone } from "./phone.js";
 import {
   renderMessage,
   updateMessageStatus,
@@ -227,7 +228,8 @@ function showLogin() {
 phoneForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   phoneError.textContent = "";
-  pendingPhoneNumber = phoneInput.value.trim();
+  // Normalize early so request AND verify use the same canonical identity.
+  pendingPhoneNumber = normalizePhone(phoneInput.value.trim());
   if (!pendingPhoneNumber) return;
 
   try {
@@ -527,7 +529,7 @@ if (dismissStorageNoticeBtn) {
 addContactForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   addContactError.textContent = "";
-  const phone = addContactInput.value.trim();
+  const phone = normalizePhone(addContactInput.value.trim());
   if (!phone) return;
 
   try {

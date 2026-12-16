@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     otp_expire_minutes: int = 5
     otp_max_attempts: int = 5
     otp_lockout_minutes: int = 15
+    # Production SMS delivery seam (see app/services/sms_service.py). Empty in dev.
+    sms_provider: str = ""
 
     database_url: str = "sqlite:///./chat_app.db"
     allowed_origins: list[str] = [

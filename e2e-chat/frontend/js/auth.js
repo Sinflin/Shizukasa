@@ -1,6 +1,8 @@
 // Talks to the /auth/* REST endpoints and manages token storage.
 // No DOM, no WebSocket — pure network + storage logic.
 
+import { normalizePhone, extractErrorMessage } from "./phone.js";
+
 // ─── API base URL ────────────────────────────────────────────
 // Exported so other modules (contacts, future services) can reuse it.
 export function apiBase() {
@@ -17,37 +19,41 @@ export function apiBase() {
 // ─── Auth endpoints ──────────────────────────────────────────
 
 export async function requestOtp(phoneNumber) {
+  const phone = normalizePhone(phoneNumber);
   const res = await fetch(`${apiBase()}/auth/request-otp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone_number: phoneNumber }),
+    body: JSON.stringify({ phone_number: phone }),
   });
   if (res.status === 429) {
     throw new Error("Too many requests — try again later");
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to request OTP");
+    throw new Error(extractErrorMessage(err, "Failed to request OTP"));
   }
   return res.json(); // { message, otp_dev_only }
 }
 
 export async function verifyOtp(phoneNumber, otp) {
+  const phone = normalizePhone(phoneNumber);
   const res = await fetch(`${apiBase()}/auth/verify-otp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone_number: phoneNumber, otp }),
+    body: JSON.stringify({ phone_number: phone, otp }),
   });
   if (res.status === 429) {
     throw new Error("Too many requests — try again later");
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Invalid or expired OTP");
+    throw new Error(extractErrorMessage(err, "Invalid or expired OTP"));
   }
   const tokens = await res.json();
   storeTokens(tokens);
-  sessionStorage.setItem("shizukasa_phone", phoneNumber);
+  // Store the normalized phone — WS frames and /users/{phone}/key expect the
+  // strict backend format, and add-contact comparisons rely on a stable identity.
+  sessionStorage.setItem("shizukasa_phone", phone);
   return tokens;
 }
 

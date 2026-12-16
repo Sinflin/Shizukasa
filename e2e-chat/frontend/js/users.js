@@ -1,4 +1,5 @@
 import { apiBase, authedFetch } from "./auth.js";
+import { extractErrorMessage } from "./phone.js";
 
 export async function uploadPublicKey(publicKeyB64) {
   const res = await authedFetch(`${apiBase()}/users/me/key`, {
@@ -11,7 +12,7 @@ export async function uploadPublicKey(publicKeyB64) {
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to upload public key");
+    throw new Error(extractErrorMessage(err, "Failed to upload public key"));
   }
   return res.json();
 }
@@ -23,7 +24,7 @@ export async function fetchPeerKey(phoneNumber) {
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to fetch peer key");
+    throw new Error(extractErrorMessage(err, "Failed to fetch peer key"));
   }
   return res.json();
 }
@@ -44,7 +45,7 @@ export async function updateMySettings(presenceVisibility) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to update presence setting");
+    throw new Error(extractErrorMessage(err, "Failed to update presence setting"));
   }
   return res.json();
 }

@@ -24,6 +24,9 @@ from app.websocket.chat_socket import manager, websocket_endpoint  # noqa: F401
 configure_logging()
 log = logging.getLogger("chat")
 
+if settings.env == "dev":
+    log.warning("dev mode: OTP codes are echoed to clients", extra={"event": "dev_otp_echo_enabled"})
+
 Base.metadata.create_all(bind=engine)
 
 

@@ -25,6 +25,7 @@ from app.services.jwt_handler import (
     create_refresh_token_with_meta,
     decode_token_claims,
 )
+from app.services import sms_service
 from app.services.otp_service import OTPLockedError, create_otp_record, verify_otp
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -49,6 +50,18 @@ def request_otp(payload: RequestOTPRequest, request: Request, db: Session = Depe
         otp_code = create_otp_record(db, payload.phone_number)
     except SQLAlchemyError:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not create OTP")
+
+    try:
+        sms_service.send(payload.phone_number, otp_code)
+    except NotImplementedError:
+        log.warning(
+            "sms_not_configured",
+            extra={"event": "sms_not_configured", "user": phone_hash(payload.phone_number)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SMS delivery is not configured on this server; contact the administrator",
+        )
 
     log.info("otp_requested", extra={"event": "otp_requested", "user": phone_hash(payload.phone_number)})
     return RequestOTPResponse(
