@@ -35,6 +35,7 @@ from app.schemas.message import (
     WSTypingFrame,
 )
 from app.services import message_queue as mq
+from app.services.contacts import are_mutual_contacts
 from app.services.jwt_handler import decode_token
 from app.websocket.connection_manager import ConnectionManager
 
@@ -62,17 +63,7 @@ def _user_exists(phone_number: str) -> bool:
 def _contact_exists(sender: str, recipient: str) -> bool:
     db = database.SessionLocal()
     try:
-        return (
-            db.query(Contact)
-            .filter(
-                or_(
-                    (Contact.owner_phone == sender) & (Contact.contact_phone == recipient),
-                    (Contact.owner_phone == recipient) & (Contact.contact_phone == sender),
-                )
-            )
-            .first()
-            is not None
-        )
+        return are_mutual_contacts(db, sender, recipient)
     finally:
         db.close()
 
@@ -123,11 +114,7 @@ def _get_mutual_contact_peers(user_id: str) -> list[tuple[str, str]]:
 def _can_relay_typing(sender: str, recipient: str) -> bool:
     db = database.SessionLocal()
     try:
-        c1 = db.query(Contact.id).filter(Contact.owner_phone == sender, Contact.contact_phone == recipient).first()
-        if c1 is None:
-            return False
-        c2 = db.query(Contact.id).filter(Contact.owner_phone == recipient, Contact.contact_phone == sender).first()
-        if c2 is None:
+        if not are_mutual_contacts(db, sender, recipient):
             return False
         users = (
             db.query(User.phone_number, User.presence_visibility)

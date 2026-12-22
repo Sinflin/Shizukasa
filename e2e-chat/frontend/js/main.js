@@ -9,7 +9,14 @@ import {
   clearSession,
   logout,
 } from "./auth.js";
-import { fetchContacts, addContact } from "./contacts.js";
+import {
+  fetchContacts,
+  addContact,
+  fetchContactRequests,
+  acceptContactRequest,
+  declineContactRequest,
+  removeContact,
+} from "./contacts.js";
 import {
   generateIdentity,
   exportPublic,
@@ -57,7 +64,10 @@ import {
   setSidebarVisibleMobile,
   currentTime,
   addConversationItem,
+  removeConversationItem,
   clearConversationList,
+  renderContactRequests,
+  clearContactRequests,
   showToast,
 } from "./ui.js";
 
@@ -215,6 +225,7 @@ function showLogin() {
   chat = null;
   clearInMemoryState();
   clearConversationList();
+  clearContactRequests();
   clearThread();
   setE2eeHeader(false, false);
   hideKeyChangeBanner();
@@ -312,14 +323,39 @@ async function handleAuthFailure(authError) {
 async function loadContacts() {
   clearConversationList();
   try {
-    const contacts = await fetchContacts();
+    const [contacts, requests] = await Promise.all([fetchContacts(), fetchContactRequests()]);
     contacts.forEach((c) => addConversationItem(c.contact_phone_number));
+    renderContactRequests(requests, handleAcceptRequest, handleDeclineRequest);
   } catch (err) {
     console.error("[main] failed to load contacts:", err);
     if (isSessionError(err)) {
       clearSession();
       showLogin();
     }
+  }
+}
+
+async function handleAcceptRequest(phone) {
+  try {
+    const contact = await acceptContactRequest(phone);
+    addConversationItem(contact.contact_phone_number);
+    const requests = await fetchContactRequests();
+    renderContactRequests(requests, handleAcceptRequest, handleDeclineRequest);
+    if (chat) chat.requestPresence();
+    showToast(`Added ${contact.contact_phone_number}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function handleDeclineRequest(phone) {
+  try {
+    await declineContactRequest(phone);
+    const requests = await fetchContactRequests();
+    renderContactRequests(requests, handleAcceptRequest, handleDeclineRequest);
+    showToast("Contact request declined");
+  } catch (err) {
+    showToast(err.message);
   }
 }
 
@@ -536,10 +572,10 @@ addContactForm.addEventListener("submit", async (e) => {
   if (!phone) return;
 
   try {
-    const contact = await addContact(phone);
-    addConversationItem(contact.contact_phone_number);
+    const res = await addContact(phone);
     addContactInput.value = "";
-    if (chat) chat.requestPresence();
+    showToast(res.message || "If this number is registered, a contact request has been sent.");
+    loadContacts();
   } catch (err) {
     addContactError.textContent = err.message;
     if (isSessionError(err)) {
@@ -704,6 +740,31 @@ async function handleIncoming(data) {
 }
 
 conversationList.addEventListener("click", async (e) => {
+  const removeBtn = e.target.closest(".convo-remove-btn");
+  if (removeBtn) {
+    e.stopPropagation();
+    const targetPhone = removeBtn.dataset.removeUserId;
+    if (!targetPhone) return;
+    try {
+      await removeContact(targetPhone);
+      removeConversationItem(targetPhone);
+      delete messageStore[targetPhone];
+      delete presenceStore[targetPhone];
+      peerKeyCache.delete(targetPhone);
+      blockedPeers.delete(targetPhone);
+      if (getActiveUserId() === targetPhone) {
+        clearThread();
+        setActiveContactName("Select a conversation");
+        setE2eeHeader(false, false);
+        hideKeyChangeBanner();
+      }
+      showToast(`Removed ${targetPhone}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+
   const item = e.target.closest(".conversation-item");
   if (!item) return;
 

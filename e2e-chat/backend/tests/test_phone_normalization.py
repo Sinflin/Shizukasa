@@ -53,13 +53,20 @@ def test_contacts_add_normalizes_phone(client):
     _login(client, "+222 (222) 2222")
     headers = {"Authorization": f"Bearer {access}"}
 
-    # Mixed separators resolve to the same registered target.
+    # Mixed separators resolve to the same registered target and return uniform 202.
     r = client.post("/contacts/add", json={"contact_phone_number": "+222 222-2222"}, headers=headers)
-    assert r.status_code == 201
-    assert r.json()["contact_phone_number"] == "+2222222222"
+    assert r.status_code == 202
 
-    listing = client.get("/contacts/", headers=headers).json()
-    assert [c["contact_phone_number"] for c in listing] == ["+2222222222"]
+    # Pending request appears on the recipient side with normalized phone number.
+    tok_b = client.post(
+        "/auth/verify-otp",
+        json={
+            "phone_number": "+2222222222",
+            "otp": client.post("/auth/request-otp", json={"phone_number": "+2222222222"}).json()["otp_dev_only"],
+        },
+    ).json()["access_token"]
+    reqs = client.get("/contacts/requests", headers={"Authorization": f"Bearer {tok_b}"}).json()
+    assert [req["from_phone_number"] for req in reqs] == ["+1111111111"]
 
 
 def test_invalid_phones_still_rejected(client):

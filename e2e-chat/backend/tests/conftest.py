@@ -50,6 +50,7 @@ def client(tmp_path):
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
     contact_router._add_contact_limiter.reset()
+    contact_router._daily_add_contact_limiter.reset()
     users_router._key_upload_limiter.reset()
     metrics.reset()
 
@@ -62,6 +63,7 @@ def client(tmp_path):
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
     contact_router._add_contact_limiter.reset()
+    contact_router._daily_add_contact_limiter.reset()
     users_router._key_upload_limiter.reset()
     metrics.reset()
     database.engine = orig_engine

@@ -4,14 +4,12 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
-from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.logging_config import phone_hash
-from app.models.contact import Contact
 from app.models.user import User
 from app.rate_limit import SlidingWindowLimiter
 from app.schemas.auth import PHONE_PATTERN
@@ -21,6 +19,7 @@ from app.schemas.users import (
     UserSettingsResponse,
     UserSettingsUpdateRequest,
 )
+from app.services.contacts import are_mutual_contacts
 from app.websocket.chat_socket import notify_visibility_change
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -101,19 +100,8 @@ def get_peer_key(
     db: Session = Depends(get_db),
 ):
     try:
-        # Generic 404 hides both existence and missing keys from non-contacts.
-        has_edge = (
-            db.query(Contact.id)
-            .filter(
-                or_(
-                    (Contact.owner_phone == current_user.phone_number) & (Contact.contact_phone == phone),
-                    (Contact.owner_phone == phone) & (Contact.contact_phone == current_user.phone_number),
-                )
-            )
-            .first()
-            is not None
-        )
-        if not has_edge:
+        # Generic 404 hides both existence and missing keys from non-mutual users.
+        if not are_mutual_contacts(db, current_user.phone_number, phone):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         target = db.get(User, phone)
         if target is None or target.public_key is None:

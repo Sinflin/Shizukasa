@@ -267,6 +267,55 @@ export function currentTime() {
 // ---------- Contact list rendering ----------
 const contactListEl = document.getElementById("conversation-list");
 const contactsEmptyEl = document.getElementById("contacts-empty");
+const requestsSectionEl = document.getElementById("requests-section");
+const requestsListEl = document.getElementById("requests-list");
+
+export function renderContactRequests(requests, onAccept, onDecline) {
+  if (!requestsSectionEl || !requestsListEl) return;
+  requestsListEl.replaceChildren();
+  if (!requests || requests.length === 0) {
+    requestsSectionEl.classList.add("hidden");
+    return;
+  }
+  requestsSectionEl.classList.remove("hidden");
+  for (const req of requests) {
+    const li = document.createElement("li");
+    li.className = "request-item";
+
+    const phoneSpan = document.createElement("span");
+    phoneSpan.textContent = req.from_phone_number;
+
+    const actions = document.createElement("span");
+    actions.className = "request-actions";
+
+    const acceptBtn = document.createElement("button");
+    acceptBtn.type = "button";
+    acceptBtn.className = "request-btn accept";
+    acceptBtn.textContent = "Accept";
+    acceptBtn.addEventListener("click", () => onAccept(req.from_phone_number));
+
+    const declineBtn = document.createElement("button");
+    declineBtn.type = "button";
+    declineBtn.className = "request-btn";
+    declineBtn.textContent = "Decline";
+    declineBtn.addEventListener("click", () => onDecline(req.from_phone_number));
+
+    actions.append(acceptBtn, declineBtn);
+    li.append(phoneSpan, actions);
+    requestsListEl.appendChild(li);
+  }
+}
+
+export function clearContactRequests() {
+  if (requestsListEl) requestsListEl.replaceChildren();
+  if (requestsSectionEl) requestsSectionEl.classList.add("hidden");
+}
+
+export function removeConversationItem(userId) {
+  const item = findConversationItem(userId);
+  if (item) item.remove();
+  refreshContactsEmpty();
+}
 
 function findConversationItem(userId) {
   return (
@@ -311,10 +360,20 @@ export function addConversationItem(userId) {
   const time = document.createElement("span");
   time.className = "convo-time";
 
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "convo-remove-btn";
+  removeBtn.setAttribute("aria-label", `Remove ${userId}`);
+  removeBtn.textContent = "×";
+  removeBtn.dataset.removeUserId = userId;
+
+  const right = document.createElement("span");
+  right.append(time, removeBtn);
+
   const preview = document.createElement("span");
   preview.className = "convo-preview";
 
-  top.append(nameWrap, time);
+  top.append(nameWrap, right);
   main.append(top, preview);
   li.append(avatar, main);
   contactListEl.appendChild(li);

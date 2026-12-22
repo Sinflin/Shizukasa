@@ -21,7 +21,12 @@ def _add_contact(client, token: str, phone: str) -> None:
         json={"contact_phone_number": phone},
         headers={"Authorization": f"Bearer {token}"},
     )
-    assert res.status_code == 201
+    assert res.status_code == 202
+
+
+def _make_mutual(client, tok_a: str, phone_a: str, tok_b: str, phone_b: str) -> None:
+    _add_contact(client, tok_a, phone_b)
+    _add_contact(client, tok_b, phone_a)
 
 
 def test_ws_rejects_invalid_and_refresh_tokens(client):
@@ -61,10 +66,17 @@ def test_ws_duplicate_session_closes_old_with_4002(client):
                 assert exc.code == 4002
 
 
+def _recv_non_presence(ws) -> dict:
+    while True:
+        data = json.loads(ws.receive_text())
+        if data.get("type") != "presence":
+            return data
+
+
 def test_ws_sender_from_jwt_and_rejects_invalid_messages(client):
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
-    _add_contact(client, tok_a, "+2222222222")
+    _make_mutual(client, tok_a, "+1111111111", tok_b, "+2222222222")
 
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         ws_a.send_text(json.dumps({"token": tok_a}))
@@ -73,34 +85,34 @@ def test_ws_sender_from_jwt_and_rejects_invalid_messages(client):
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
 
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "bad1", "to": "bad", "ciphertext": "hi"}))
-        err = json.loads(ws_a.receive_text())
+        err = _recv_non_presence(ws_a)
         assert err["type"] == "error"
         assert err["code"] == "invalid_message"
 
         ws_a.send_text(
             json.dumps({"type": "send", "msg_id": "m1", "to": "+2222222222", "from": "+9999999999", "ciphertext": "hello"})
         )
-        assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "m1"}
-        delivered = json.loads(ws_b.receive_text())
+        assert _recv_non_presence(ws_a) == {"type": "sent", "msg_id": "m1"}
+        delivered = _recv_non_presence(ws_b)
         assert delivered["type"] == "message"
         assert delivered["msg_id"] == "m1"
         assert delivered["from"] == "+1111111111"
         assert delivered["ciphertext"] == "hello"
 
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "m2", "to": "+3333333333", "ciphertext": "nobody"}))
-        assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "not_permitted", "msg_id": "m2"}
+        assert _recv_non_presence(ws_a) == {"type": "error", "code": "not_permitted", "msg_id": "m2"}
 
 
 def test_offline_queue_drain_ack_and_receipts(client):
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
-    _add_contact(client, tok_a, "+2222222222")
+    _make_mutual(client, tok_a, "+1111111111", tok_b, "+2222222222")
 
     with client.websocket_connect("/ws") as ws_a:
         ws_a.send_text(json.dumps({"token": tok_a}))
         assert json.loads(ws_a.receive_text())["message"] == "authenticated"
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "m1", "to": "+2222222222", "ciphertext": "queued-msg"}))
-        assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "m1"}
+        assert _recv_non_presence(ws_a) == {"type": "sent", "msg_id": "m1"}
 
     assert mq.queue_depth() == 1
     assert mq.ack("+1111111111", "+1111111111", "m1") is False
@@ -108,7 +120,7 @@ def test_offline_queue_drain_ack_and_receipts(client):
     with client.websocket_connect("/ws") as ws_b:
         ws_b.send_text(json.dumps({"token": tok_b}))
         assert json.loads(ws_b.receive_text())["message"] == "authenticated"
-        msg = json.loads(ws_b.receive_text())
+        msg = _recv_non_presence(ws_b)
         assert msg["type"] == "message"
         assert msg["msg_id"] == "m1"
         assert msg["from"] == "+1111111111"
@@ -117,7 +129,7 @@ def test_offline_queue_drain_ack_and_receipts(client):
 
         ws_b.send_text(json.dumps({"type": "ack", "msg_id": "m1", "from": "+1111111111"}))
         ws_b.send_text("{}")
-        assert json.loads(ws_b.receive_text())["code"] == "invalid_message"
+        assert _recv_non_presence(ws_b)["code"] == "invalid_message"
 
     assert mq.queue_depth() == 0
 

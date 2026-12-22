@@ -11,7 +11,7 @@ export async function fetchContacts() {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractErrorMessage(err, "Failed to load contacts"));
   }
-  return res.json(); // [{ contact_phone_number, added_at }]
+  return res.json();
 }
 
 export async function addContact(phoneNumber) {
@@ -23,7 +23,52 @@ export async function addContact(phoneNumber) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(extractErrorMessage(err, "Failed to add contact"));
+    throw new Error(extractErrorMessage(err, "Failed to send contact request"));
   }
-  return res.json(); // { contact_phone_number, added_at }
+  return res.json();
+}
+
+export async function fetchContactRequests() {
+  const res = await authedFetch(`${apiBase()}/contacts/requests`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to load contact requests"));
+  }
+  return res.json();
+}
+
+export async function acceptContactRequest(phoneNumber) {
+  const phone = normalizePhone(phoneNumber);
+  const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/accept`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to accept request"));
+  }
+  return res.json();
+}
+
+export async function declineContactRequest(phoneNumber) {
+  const phone = normalizePhone(phoneNumber);
+  const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/decline`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to decline request"));
+  }
+  return res.json();
+}
+
+export async function removeContact(phoneNumber) {
+  const phone = normalizePhone(phoneNumber);
+  const res = await authedFetch(`${apiBase()}/contacts/${encodeURIComponent(phone)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to remove contact"));
+  }
+  return res.json();
 }

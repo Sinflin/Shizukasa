@@ -673,6 +673,75 @@ input:focus-visible {
   color: var(--ink-faint);
 }
 
+.requests-section {
+  margin: 0 10px 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.requests-section.hidden {
+  display: none;
+}
+
+.requests-title {
+  margin: 0 0 6px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+}
+
+.requests-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.request-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.request-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.request-btn,
+.convo-remove-btn {
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+
+.request-btn.accept {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--paper);
+}
+
+.convo-remove-btn {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.convo-remove-btn:hover {
+  color: #a35050;
+}
+
 
 /* ============================================================
    Logout button + toast notifications

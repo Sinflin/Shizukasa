@@ -18,3 +18,12 @@ class ContactResponse(BaseModel):
 
     contact_phone_number: str
     added_at: datetime
+
+
+class ContactRequestResponse(BaseModel):
+    from_phone_number: str
+    created_at: datetime
+
+
+class ContactActionResponse(BaseModel):
+    message: str
