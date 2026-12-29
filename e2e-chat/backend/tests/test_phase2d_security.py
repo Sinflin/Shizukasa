@@ -26,7 +26,12 @@ def _add_contact(client, token: str, phone: str) -> None:
         json={"contact_phone_number": phone},
         headers={"Authorization": f"Bearer {token}"},
     )
-    assert res.status_code == 201
+    assert res.status_code == 202
+
+
+def _make_mutual(client, tok_a: str, phone_a: str, tok_b: str, phone_b: str) -> None:
+    _add_contact(client, tok_a, phone_b)
+    _add_contact(client, tok_b, phone_a)
 
 
 def test_startup_fails_on_default_or_short_secret(monkeypatch):
@@ -52,15 +57,17 @@ def test_startup_fails_on_default_or_short_secret(monkeypatch):
 def test_stale_socket_cleanup_preserves_new_session(client):
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
-    _add_contact(client, tok_b, "+1111111111")
+    _make_mutual(client, tok_a, "+1111111111", tok_b, "+2222222222")
 
     with client.websocket_connect("/ws") as ws1:
         ws1.send_text(json.dumps({"token": tok_a}))
         assert json.loads(ws1.receive_text())["message"] == "authenticated"
+        assert json.loads(ws1.receive_text())["type"] == "presence"
 
         with client.websocket_connect("/ws") as ws2:
             ws2.send_text(json.dumps({"token": tok_a}))
             assert json.loads(ws2.receive_text())["message"] == "authenticated"
+            assert json.loads(ws2.receive_text())["type"] == "presence"
 
             # Trigger old socket disconnect cleanup before testing delivery on ws2.
             try:
@@ -71,6 +78,8 @@ def test_stale_socket_cleanup_preserves_new_session(client):
             with client.websocket_connect("/ws") as ws_b:
                 ws_b.send_text(json.dumps({"token": tok_b}))
                 assert json.loads(ws_b.receive_text())["message"] == "authenticated"
+                assert json.loads(ws_b.receive_text())["type"] == "presence"
+                assert json.loads(ws2.receive_text())["type"] == "presence"
                 ws_b.send_text(
                     json.dumps({"type": "send", "msg_id": "m-alive", "to": "+1111111111", "ciphertext": "still-alive"})
                 )
@@ -116,11 +125,18 @@ def test_ws_oversized_frame_closes_with_1009(client):
         assert exc.value.code == 1009
 
 
+def _recv_non_presence(ws) -> dict:
+    while True:
+        data = json.loads(ws.receive_text())
+        if data.get("type") != "presence":
+            return data
+
+
 def test_ws_rate_limit_drops_and_closes_after_5_violations(client, monkeypatch):
     monkeypatch.setattr(chat_socket, "RATE_LIMIT_REFILL", 0.0)
     tok_a, _ = _login(client, "+1111111111")
     tok_b, _ = _login(client, "+2222222222")
-    _add_contact(client, tok_a, "+2222222222")
+    _make_mutual(client, tok_a, "+1111111111", tok_b, "+2222222222")
 
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         ws_a.send_text(json.dumps({"token": tok_a}))
@@ -132,17 +148,17 @@ def test_ws_rate_limit_drops_and_closes_after_5_violations(client, monkeypatch):
             ws_a.send_text(
                 json.dumps({"type": "send", "msg_id": f"m{i}", "to": "+2222222222", "ciphertext": f"m{i}"})
             )
-            assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": f"m{i}"}
-            assert json.loads(ws_b.receive_text())["ciphertext"] == f"m{i}"
+            assert _recv_non_presence(ws_a) == {"type": "sent", "msg_id": f"m{i}"}
+            assert _recv_non_presence(ws_b)["ciphertext"] == f"m{i}"
 
         for i in range(4):
             ws_a.send_text(
                 json.dumps({"type": "send", "msg_id": f"ex{i}", "to": "+2222222222", "ciphertext": "excess"})
             )
-            assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "rate_limited"}
+            assert _recv_non_presence(ws_a) == {"type": "error", "code": "rate_limited"}
 
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "final", "to": "+2222222222", "ciphertext": "final"}))
-        assert json.loads(ws_a.receive_text()) == {"type": "error", "code": "rate_limited"}
+        assert _recv_non_presence(ws_a) == {"type": "error", "code": "rate_limited"}
         with pytest.raises(WebSocketDisconnect) as exc:
             ws_a.receive_text()
         assert exc.value.code == 1008
@@ -165,8 +181,14 @@ def test_non_contact_send_rejected_without_enumeration(client):
         assert err_existing["code"] == "not_permitted"
         assert err_missing["code"] == "not_permitted"
 
-        # Recipient adding sender permits sender to message recipient.
+        # One-way add is not enough; both sides must add each other (mutual consent).
         _add_contact(client, tok_b, "+1111111111")
+        assert json.loads(ws_a.receive_text()) == {"type": "contacts_changed"}
+        ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc-oneway", "to": "+2222222222", "ciphertext": "nope"}))
+        assert json.loads(ws_a.receive_text())["code"] == "not_permitted"
+
+        _add_contact(client, tok_a, "+2222222222")
+        assert json.loads(ws_b.receive_text()) == {"type": "contacts_changed"}
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc3", "to": "+2222222222", "ciphertext": "now-ok"}))
         assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "nc3"}
         assert json.loads(ws_b.receive_text())["ciphertext"] == "now-ok"
@@ -190,9 +212,11 @@ def test_otp_lockout_prior_invalidation_and_env_omission(client, monkeypatch):
     locked = client.post("/auth/verify-otp", json={"phone_number": "+1111111111", "otp": otp2})
     assert locked.status_code == 429
 
-    monkeypatch.setattr("app.routers.auth.settings.env", "prod")
+    monkeypatch.setattr("app.config.settings.env", "prod")
+    # In prod the OTP is no longer echoed, and without a delivery provider the
+    # request fails closed (delivery itself is covered in test_otp_delivery.py).
     r_prod = client.post("/auth/request-otp", json={"phone_number": "+12223334444"})
-    assert r_prod.status_code == 200
+    assert r_prod.status_code == 503
     assert "otp_dev_only" not in r_prod.json()
 
 

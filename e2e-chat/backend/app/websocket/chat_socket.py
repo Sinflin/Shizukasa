@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -26,8 +27,11 @@ from app.schemas.message import (
     WSClientFrame,
     WSPresenceSubFrame,
     WSSendFrame,
+    WSServerContactsChangedFrame,
     WSServerDeliveredFrame,
     WSServerErrorFrame,
+    WSServerFailedFrame,
+    WSServerKeyChangedFrame,
     WSServerMessageFrame,
     WSServerPresenceFrame,
     WSServerSentFrame,
@@ -35,7 +39,8 @@ from app.schemas.message import (
     WSTypingFrame,
 )
 from app.services import message_queue as mq
-from app.services.jwt_handler import decode_token
+from app.services.contacts import are_mutual_contacts
+from app.services.jwt_handler import decode_token_claims
 from app.websocket.connection_manager import ConnectionManager
 
 log = logging.getLogger("chat")
@@ -62,17 +67,7 @@ def _user_exists(phone_number: str) -> bool:
 def _contact_exists(sender: str, recipient: str) -> bool:
     db = database.SessionLocal()
     try:
-        return (
-            db.query(Contact)
-            .filter(
-                or_(
-                    (Contact.owner_phone == sender) & (Contact.contact_phone == recipient),
-                    (Contact.owner_phone == recipient) & (Contact.contact_phone == sender),
-                )
-            )
-            .first()
-            is not None
-        )
+        return are_mutual_contacts(db, sender, recipient)
     finally:
         db.close()
 
@@ -123,11 +118,7 @@ def _get_mutual_contact_peers(user_id: str) -> list[tuple[str, str]]:
 def _can_relay_typing(sender: str, recipient: str) -> bool:
     db = database.SessionLocal()
     try:
-        c1 = db.query(Contact.id).filter(Contact.owner_phone == sender, Contact.contact_phone == recipient).first()
-        if c1 is None:
-            return False
-        c2 = db.query(Contact.id).filter(Contact.owner_phone == recipient, Contact.contact_phone == sender).first()
-        if c2 is None:
+        if not are_mutual_contacts(db, sender, recipient):
             return False
         users = (
             db.query(User.phone_number, User.presence_visibility)
@@ -195,7 +186,8 @@ async def _send_error(websocket: WebSocket, code: str, msg_id: str | None = None
         log.warning("ws_error_send_failed", extra={"event": "ws_error_send_failed", "code": code})
 
 
-async def _authenticate_socket(websocket: WebSocket) -> str | None:
+async def _authenticate_socket(websocket: WebSocket) -> tuple[str, float] | None:
+    """Return (user_id, access-token expiry as a unix timestamp), or None once rejected."""
     try:
         raw = await websocket.receive_text()
         if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
@@ -211,7 +203,8 @@ async def _authenticate_socket(websocket: WebSocket) -> str | None:
         return None
 
     try:
-        user_id = decode_token(payload.token, expected_type="access")
+        claims = decode_token_claims(payload.token, expected_type="access")
+        user_id, expires_at = claims["sub"], float(claims["exp"])
     except JWTError:
         await websocket.send_text(json.dumps({"error": "invalid_token"}))
         await websocket.close(code=4001)
@@ -232,7 +225,39 @@ async def _authenticate_socket(websocket: WebSocket) -> str | None:
 
     log.info("ws_auth", extra={"event": "ws_auth", "user": phone_hash(user_id)})
     await websocket.send_text(json.dumps({"message": "authenticated"}))
-    return user_id
+    return user_id, expires_at
+
+
+async def _flush_receipts(user_id: str, websocket: WebSocket, *, failed: bool) -> bool:
+    frame_type = WSServerFailedFrame if failed else WSServerDeliveredFrame
+    cursor = None
+    while True:
+        receipts = await run_in_threadpool(mq.receipts_batch, user_id, cursor, mq.BATCH_SIZE, failed=failed)
+        if not receipts:
+            return True
+        pushed_ids: list[int] = []
+        push_failed = False
+        for item in receipts:
+            wire = frame_type(msg_id=item.msg_id, to=item.recipient_phone).model_dump_json()
+            try:
+                await websocket.send_text(wire)
+            except Exception:
+                metrics.inc("push_failures")
+                log.warning(
+                    "ws_receipt_push_failed",
+                    extra={"event": "ws_receipt_push_failed", "user": phone_hash(user_id)},
+                )
+                push_failed = True
+                break
+            pushed_ids.append(item.id)
+        if pushed_ids:
+            await run_in_threadpool(mq.delete_receipts_by_ids, user_id, pushed_ids, failed=failed)
+        if push_failed:
+            return False
+        if len(receipts) < mq.BATCH_SIZE:
+            return True
+        last = receipts[-1]
+        cursor = (last.created_at, last.id)
 
 
 async def _flush_pending(user_id: str, websocket: WebSocket) -> bool:
@@ -262,36 +287,9 @@ async def _flush_pending(user_id: str, websocket: WebSocket) -> bool:
         last = rows[-1]
         cursor = (last.created_at, last.id)
 
-    receipt_cursor = None
-    while True:
-        receipts = await run_in_threadpool(mq.receipts_batch, user_id, receipt_cursor, mq.BATCH_SIZE)
-        if not receipts:
-            break
-        pushed_ids: list[int] = []
-        failed = False
-        for item in receipts:
-            wire = WSServerDeliveredFrame(msg_id=item.msg_id, to=item.recipient_phone).model_dump_json()
-            try:
-                await websocket.send_text(wire)
-            except Exception:
-                metrics.inc("push_failures")
-                log.warning(
-                    "ws_receipt_push_failed",
-                    extra={"event": "ws_receipt_push_failed", "user": phone_hash(user_id)},
-                )
-                failed = True
-                break
-            pushed_ids.append(item.id)
-        if pushed_ids:
-            await run_in_threadpool(mq.delete_receipts_by_ids, user_id, pushed_ids)
-        if failed:
-            return False
-        if len(receipts) < mq.BATCH_SIZE:
-            break
-        last_r = receipts[-1]
-        receipt_cursor = (last_r.created_at, last_r.id)
-
-    return True
+    return await _flush_receipts(user_id, websocket, failed=False) and await _flush_receipts(
+        user_id, websocket, failed=True
+    )
 
 
 async def _send_presence_snapshot(user_id: str, websocket: WebSocket) -> bool:
@@ -345,6 +343,18 @@ async def notify_visibility_change(user_id: str, new_visibility: str) -> None:
             await _send_presence_snapshot(user_id, ws)
 
 
+async def notify_contacts_changed(user_id: str) -> None:
+    await manager.send_to_user(user_id, WSServerContactsChangedFrame().model_dump_json())
+
+
+async def notify_key_changed(user_id: str) -> None:
+    """Tell online contacts to drop their cached key, so they stop encrypting to the old one."""
+    peers = await run_in_threadpool(_get_mutual_contact_peers, user_id)
+    wire = WSServerKeyChangedFrame(user=user_id).model_dump_json()
+    for peer_phone, _ in peers:
+        await manager.send_to_user(peer_phone, wire)
+
+
 async def _handle_send(user_id: str, frame: WSSendFrame, websocket: WebSocket) -> None:
     try:
         permitted = await run_in_threadpool(_contact_exists, user_id, frame.to)
@@ -394,12 +404,14 @@ async def _handle_ack(user_id: str, frame: WSAckFrame) -> None:
     if not deleted:
         return
 
-    metrics.inc("messages_delivered")
-    receipt_wire = WSServerDeliveredFrame(msg_id=frame.msg_id, to=user_id).model_dump_json()
+    failed = frame.status == "failed"
+    metrics.inc("messages_undecryptable" if failed else "messages_delivered")
+    frame_type = WSServerFailedFrame if failed else WSServerDeliveredFrame
+    receipt_wire = frame_type(msg_id=frame.msg_id, to=user_id).model_dump_json()
     sent_live = await manager.send_to_user(frame.from_, receipt_wire)
     if not sent_live:
         try:
-            await run_in_threadpool(mq.add_receipt, frame.from_, user_id, frame.msg_id)
+            await run_in_threadpool(mq.add_receipt, frame.from_, user_id, frame.msg_id, failed=failed)
         except mq.QueueError as exc:
             log.warning(
                 "ws_receipt_store_failed",
@@ -435,7 +447,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     try:
-        user_id = await asyncio.wait_for(_authenticate_socket(websocket), timeout=AUTH_TIMEOUT_SEC)
+        auth = await asyncio.wait_for(_authenticate_socket(websocket), timeout=AUTH_TIMEOUT_SEC)
     except asyncio.TimeoutError:
         try:
             await websocket.send_text(json.dumps({"error": "auth_timeout"}))
@@ -445,9 +457,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         metrics.inc("auth_failures")
         return
 
-    if user_id is None:
+    if auth is None:
         metrics.inc("auth_failures")
         return
+    user_id, expires_at = auth
 
     metrics.inc("ws_connections")
     bucket = TokenBucket(capacity=RATE_LIMIT_CAPACITY, refill_per_sec=RATE_LIMIT_REFILL)
@@ -462,7 +475,17 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await _broadcast_presence(user_id, online=True)
 
         while True:
-            raw = await websocket.receive_text()
+            # The session ends with its access token; clients refresh and reconnect on 4001.
+            try:
+                raw = await asyncio.wait_for(websocket.receive_text(), timeout=max(0.0, expires_at - time.time()))
+            except asyncio.TimeoutError:
+                await websocket.close(code=4001)
+                return
+
+            if not manager.is_current(user_id, websocket):
+                # 4002: replaced by a newer login. 1011: dropped after a failed push, so reconnect.
+                await websocket.close(code=4002 if manager.is_online(user_id) else 1011)
+                return
 
             if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
                 metrics.inc("messages_rejected")

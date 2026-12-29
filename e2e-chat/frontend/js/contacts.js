@@ -3,25 +3,70 @@
 // and automatically retry once on 401 after refreshing the token.
 
 import { apiBase, authedFetch } from "./auth.js";
+import { normalizePhone, extractErrorMessage } from "./phone.js";
 
 export async function fetchContacts() {
   const res = await authedFetch(`${apiBase()}/contacts/`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to load contacts");
+    throw new Error(extractErrorMessage(err, "Failed to load contacts"));
   }
-  return res.json(); // [{ contact_phone_number, added_at }]
+  return res.json();
 }
 
 export async function addContact(phoneNumber) {
+  const phone = normalizePhone(phoneNumber);
   const res = await authedFetch(`${apiBase()}/contacts/add`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contact_phone_number: phoneNumber }),
+    body: JSON.stringify({ contact_phone_number: phone }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to add contact");
+    throw new Error(extractErrorMessage(err, "Failed to send contact request"));
   }
-  return res.json(); // { contact_phone_number, added_at }
+  return res.json();
+}
+
+export async function fetchContactRequests() {
+  const res = await authedFetch(`${apiBase()}/contacts/requests`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to load contact requests"));
+  }
+  return res.json();
+}
+
+// The phones below come from the server, so they are used exactly as received.
+export async function acceptContactRequest(phone) {
+  const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/accept`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to accept request"));
+  }
+  return res.json();
+}
+
+export async function declineContactRequest(phone) {
+  const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/decline`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to decline request"));
+  }
+  return res.json();
+}
+
+export async function removeContact(phone) {
+  const res = await authedFetch(`${apiBase()}/contacts/${encodeURIComponent(phone)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractErrorMessage(err, "Failed to remove contact"));
+  }
+  return res.json();
 }

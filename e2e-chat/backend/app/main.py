@@ -24,6 +24,9 @@ from app.websocket.chat_socket import manager, websocket_endpoint  # noqa: F401
 configure_logging()
 log = logging.getLogger("chat")
 
+if settings.env == "dev":
+    log.warning("dev mode: OTP codes are echoed to clients", extra={"event": "dev_otp_echo_enabled"})
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -56,10 +59,24 @@ async def lifespan(app: FastAPI):
         task.cancel()
 
 
+_API_DOCS_PATHS = ("/docs", "/redoc")
+
+
+def api_docs_urls(env: str) -> dict[str, str | None]:
+    """Publish the interactive docs and schema in dev only."""
+    dev = env == "dev"
+    return {
+        "docs_url": "/docs" if dev else None,
+        "redoc_url": "/redoc" if dev else None,
+        "openapi_url": "/openapi.json" if dev else None,
+    }
+
+
 app = FastAPI(
     title="E2E Chat Application",
     description="End to End Chatting Website using WebSocket and FastAPI.",
     lifespan=lifespan,
+    **api_docs_urls(settings.env),
 )
 
 app.add_middleware(
@@ -82,6 +99,11 @@ async def security_headers(request: Request, call_next):
     response: Response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    if not request.url.path.startswith(_API_DOCS_PATHS):  # Swagger UI needs its CDN assets
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    if settings.env != "dev":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if request.url.path.startswith("/auth"):
         response.headers["Cache-Control"] = "no-store"
     return response

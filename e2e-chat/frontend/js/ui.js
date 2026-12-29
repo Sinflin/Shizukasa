@@ -19,6 +19,20 @@ const verifyPeerEl = document.getElementById("verify-peer-phone");
 const verifyStateEl = document.getElementById("verify-status-badge");
 const verifyDigitsEl = document.getElementById("verify-safety-number");
 
+const confirmDialogEl = document.getElementById("confirm-dialog");
+const confirmTitleEl = document.getElementById("confirm-title");
+const confirmTextEl = document.getElementById("confirm-text");
+const confirmOkEl = document.getElementById("confirm-ok-btn");
+const confirmCancelEl = document.getElementById("confirm-cancel-btn");
+
+function createStatusEl(status) {
+  if (status !== "failed") return createTickSvg(status);
+  const el = document.createElement("span");
+  el.className = "not-delivered";
+  el.textContent = "Not delivered";
+  return el;
+}
+
 function createTickSvg(status) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -64,7 +78,7 @@ export function renderMessage({ msg_id, text, direction, time, status }) {
   meta.textContent = time || currentTime();
 
   if (direction === "outgoing" && status) {
-    meta.appendChild(createTickSvg(status));
+    meta.appendChild(createStatusEl(status));
   }
 
   wrapper.appendChild(bubble);
@@ -79,9 +93,8 @@ export function updateMessageStatus(msgId, status) {
   if (!el) return;
   const meta = el.querySelector(".meta");
   if (!meta) return;
-  const old = meta.querySelector(".tick");
-  if (old) old.remove();
-  meta.appendChild(createTickSvg(status));
+  meta.querySelector(".tick, .not-delivered")?.remove();
+  meta.appendChild(createStatusEl(status));
 }
 
 export function clearThread() {
@@ -94,12 +107,9 @@ export function clearThread() {
   }
 }
 
+// Our own connection, not the contact's presence. With a chat open the wording
+// has to make that clear.
 export function setConnectionStatus(status) {
-  if (getActiveUserId()) return;
-  if (typeof status === "boolean") {
-    status = status ? "online" : "offline";
-  }
-
   if (connectionDot) {
     connectionDot.classList.remove("hidden");
     connectionDot.classList.toggle("online", status === "online");
@@ -112,7 +122,7 @@ export function setConnectionStatus(status) {
     } else if (status === "connecting") {
       activeStatusEl.textContent = "Connecting…";
     } else {
-      activeStatusEl.textContent = "Offline";
+      activeStatusEl.textContent = getActiveUserId() ? "You're offline" : "Offline";
     }
   }
 }
@@ -222,6 +232,28 @@ export function closeVerifyDialog() {
   }
 }
 
+// Resolves to true only if the user presses the confirm button.
+export function confirmAction({ title, message, confirmLabel }) {
+  if (confirmDialogEl.open) return Promise.resolve(false);
+  confirmTitleEl.textContent = title;
+  confirmTextEl.textContent = message;
+  confirmOkEl.textContent = confirmLabel;
+  confirmDialogEl.returnValue = "";
+  return new Promise((resolve) => {
+    confirmDialogEl.addEventListener("close", () => resolve(confirmDialogEl.returnValue === "confirm"), {
+      once: true,
+    });
+    confirmDialogEl.showModal();
+  });
+}
+
+export function closeConfirmDialog() {
+  if (confirmDialogEl.open) confirmDialogEl.close();
+}
+
+confirmOkEl.addEventListener("click", () => confirmDialogEl.close("confirm"));
+confirmCancelEl.addEventListener("click", () => confirmDialogEl.close());
+
 export function getActiveUserId() {
   const activeItem = document.querySelector(".conversation-item.active");
   return activeItem ? activeItem.dataset.userId : null;
@@ -229,8 +261,16 @@ export function getActiveUserId() {
 
 export function setActiveConversation(userId) {
   document.querySelectorAll(".conversation-item").forEach((item) => {
-    item.classList.toggle("active", item.dataset.userId === userId);
+    const active = item.dataset.userId === userId;
+    item.classList.toggle("active", active);
+    const openBtn = item.querySelector(".convo-open");
+    if (active) openBtn.setAttribute("aria-current", "true");
+    else openBtn.removeAttribute("aria-current");
   });
+}
+
+export function getConversationIds() {
+  return Array.from(document.querySelectorAll(".conversation-item"), (item) => item.dataset.userId);
 }
 
 export function updateSidebarPreview(userId, text, time) {
@@ -244,14 +284,37 @@ export function updateSidebarPreview(userId, text, time) {
   if (timeEl) timeEl.textContent = time || currentTime();
 }
 
+// True when the user can actually see this chat: it is open, the tab is in front,
+// and on small screens the contact list isn't covering it.
+export function isThreadVisible(userId) {
+  if (getActiveUserId() !== userId || document.visibilityState !== "visible") return false;
+  return !window.matchMedia("(max-width: 760px)").matches || sidebarEl.classList.contains("hidden");
+}
+
+export function setUnreadCount(userId, count) {
+  const badge = findConversationItem(userId)?.querySelector(".convo-unread");
+  if (!badge) return;
+  badge.hidden = count === 0;
+  badge.textContent = count > 99 ? "99+" : String(count);
+  badge.setAttribute("aria-label", `${count} unread`);
+}
+
+const baseTitle = document.title;
+export function setTitleUnread(total) {
+  document.title = total > 0 ? `(${total}) ${baseTitle}` : baseTitle;
+}
+
 export function filterConversations(query) {
   const q = query.trim().toLowerCase();
+  let shown = 0;
   document.querySelectorAll(".conversation-item").forEach((item) => {
     const name = item.querySelector(".convo-name")?.textContent.toLowerCase() || "";
     const preview = item.querySelector(".convo-preview")?.textContent.toLowerCase() || "";
     const matches = name.includes(q) || preview.includes(q);
     item.style.display = matches ? "" : "none";
+    if (matches) shown += 1;
   });
+  searchEmptyEl.hidden = shown > 0 || contactListEl.children.length === 0;
 }
 
 export function setSidebarVisibleMobile(visible) {
@@ -267,6 +330,56 @@ export function currentTime() {
 // ---------- Contact list rendering ----------
 const contactListEl = document.getElementById("conversation-list");
 const contactsEmptyEl = document.getElementById("contacts-empty");
+const searchEmptyEl = document.getElementById("search-empty");
+const requestsSectionEl = document.getElementById("requests-section");
+const requestsListEl = document.getElementById("requests-list");
+
+export function renderContactRequests(requests, onAccept, onDecline) {
+  if (!requestsSectionEl || !requestsListEl) return;
+  requestsListEl.replaceChildren();
+  if (!requests || requests.length === 0) {
+    requestsSectionEl.classList.add("hidden");
+    return;
+  }
+  requestsSectionEl.classList.remove("hidden");
+  for (const req of requests) {
+    const li = document.createElement("li");
+    li.className = "request-item";
+
+    const phoneSpan = document.createElement("span");
+    phoneSpan.textContent = req.from_phone_number;
+
+    const actions = document.createElement("span");
+    actions.className = "request-actions";
+
+    const acceptBtn = document.createElement("button");
+    acceptBtn.type = "button";
+    acceptBtn.className = "request-btn accept";
+    acceptBtn.textContent = "Accept";
+    acceptBtn.addEventListener("click", () => onAccept(req.from_phone_number));
+
+    const declineBtn = document.createElement("button");
+    declineBtn.type = "button";
+    declineBtn.className = "request-btn";
+    declineBtn.textContent = "Decline";
+    declineBtn.addEventListener("click", () => onDecline(req.from_phone_number));
+
+    actions.append(acceptBtn, declineBtn);
+    li.append(phoneSpan, actions);
+    requestsListEl.appendChild(li);
+  }
+}
+
+export function clearContactRequests() {
+  if (requestsListEl) requestsListEl.replaceChildren();
+  if (requestsSectionEl) requestsSectionEl.classList.add("hidden");
+}
+
+export function removeConversationItem(userId) {
+  const item = findConversationItem(userId);
+  if (item) item.remove();
+  refreshContactsEmpty();
+}
 
 function findConversationItem(userId) {
   return (
@@ -283,11 +396,16 @@ function refreshContactsEmpty() {
 }
 
 export function addConversationItem(userId) {
-  if (findConversationItem(userId)) return;
+  if (findConversationItem(userId)) return false;
 
   const li = document.createElement("li");
   li.className = "conversation-item";
   li.dataset.userId = userId;
+
+  // A real button, so contacts can be reached and opened from the keyboard.
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "convo-open";
 
   const avatar = document.createElement("span");
   avatar.className = "avatar";
@@ -311,14 +429,27 @@ export function addConversationItem(userId) {
   const time = document.createElement("span");
   time.className = "convo-time";
 
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "convo-remove-btn";
+  removeBtn.setAttribute("aria-label", `Remove ${userId}`);
+  removeBtn.textContent = "×";
+  removeBtn.dataset.removeUserId = userId;
+
   const preview = document.createElement("span");
   preview.className = "convo-preview";
 
   top.append(nameWrap, time);
   main.append(top, preview);
-  li.append(avatar, main);
+  const unread = document.createElement("span");
+  unread.className = "convo-unread";
+  unread.setAttribute("role", "img"); // so the aria-label is read out
+  unread.hidden = true;
+  openBtn.append(avatar, main, unread);
+  li.append(openBtn, removeBtn);
   contactListEl.appendChild(li);
   refreshContactsEmpty();
+  return true;
 }
 
 export function clearConversationList() {

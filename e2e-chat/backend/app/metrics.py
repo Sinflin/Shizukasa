@@ -14,6 +14,7 @@ _counters: dict[str, int] = {
     "messages_rejected": 0,
     "messages_accepted": 0,
     "messages_delivered": 0,
+    "messages_undecryptable": 0,
     "purge_rows": 0,
     "push_failures": 0,
     "presence_events_sent": 0,

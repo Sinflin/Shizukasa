@@ -55,3 +55,24 @@ class Receipt(Base):
     status = Column(String(16), nullable=False, default="delivered")
     created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class FailedReceipt(Base):
+    """Like Receipt, for messages the recipient could not decrypt.
+
+    A separate table because existing databases carry ck_receipt_status, which only
+    allows 'delivered'; create_all() adds tables but never alters them.
+    """
+
+    __tablename__ = "failed_receipts"
+    __table_args__ = (
+        UniqueConstraint("sender_phone", "msg_id", name="uq_failed_receipt_sender_msg"),
+        Index("ix_failed_receipt_sender_created", "sender_phone", "created_at", "id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    msg_id = Column(String(36), nullable=False)
+    sender_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
+    recipient_phone = Column(String(16), ForeignKey("users.phone_number"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)

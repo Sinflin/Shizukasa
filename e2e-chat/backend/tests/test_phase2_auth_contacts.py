@@ -52,10 +52,13 @@ def test_token_type_confusion_and_contacts_errors(client):
 
     headers = {"Authorization": f"Bearer {access}"}
     assert client.post("/contacts/add", json={"contact_phone_number": "bad"}, headers=headers).status_code == 422
-    assert client.post("/contacts/add", json={"contact_phone_number": "+1111111111"}, headers=headers).status_code == 404
-    assert client.post("/contacts/add", json={"contact_phone_number": "+9999999999"}, headers=headers).status_code == 404
-    assert client.post("/contacts/add", json={"contact_phone_number": "+2222222222"}, headers=headers).status_code == 201
-    assert client.post("/contacts/add", json={"contact_phone_number": "+2222222222"}, headers=headers).status_code == 409
+    # Uniform 202 prevents enumerating self, unknown, or already-requested numbers.
+    r_self = client.post("/contacts/add", json={"contact_phone_number": "+1111111111"}, headers=headers)
+    r_unknown = client.post("/contacts/add", json={"contact_phone_number": "+9999999999"}, headers=headers)
+    r_new = client.post("/contacts/add", json={"contact_phone_number": "+2222222222"}, headers=headers)
+    r_dup = client.post("/contacts/add", json={"contact_phone_number": "+2222222222"}, headers=headers)
+    assert [r_self.status_code, r_unknown.status_code, r_new.status_code, r_dup.status_code] == [202, 202, 202, 202]
+    assert r_self.json() == r_unknown.json() == r_new.json() == r_dup.json()
 
 
 def test_logs_never_leak_sensitive_data(client, caplog):

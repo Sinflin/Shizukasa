@@ -16,7 +16,7 @@ class WSAuthPayload(BaseModel):
 class WSSendFrame(BaseModel):
     type: Literal["send"]
     msg_id: str = Field(..., min_length=1, max_length=36, pattern=MSG_ID_PATTERN)
-    to: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
+    to: str = Field(..., max_length=16, pattern=PHONE_PATTERN)
     ciphertext: str = Field(..., min_length=1, max_length=7500)
 
 
@@ -25,12 +25,14 @@ class WSAckFrame(BaseModel):
 
     type: Literal["ack"]
     msg_id: str = Field(..., min_length=1, max_length=36, pattern=MSG_ID_PATTERN)
-    from_: str = Field(..., alias="from", min_length=4, max_length=15, pattern=PHONE_PATTERN)
+    from_: str = Field(..., alias="from", max_length=16, pattern=PHONE_PATTERN)
+    # "failed": received but undecryptable, so the sender must not be told it was delivered.
+    status: Literal["delivered", "failed"] = "delivered"
 
 
 class WSTypingFrame(BaseModel):
     type: Literal["typing"]
-    to: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
+    to: str = Field(..., max_length=16, pattern=PHONE_PATTERN)
     state: Literal["start", "stop"]
 
 
@@ -63,6 +65,25 @@ class WSServerDeliveredFrame(BaseModel):
     type: Literal["delivered"] = "delivered"
     msg_id: str
     to: str
+
+
+class WSServerFailedFrame(BaseModel):
+    """The recipient got the message but could not decrypt it."""
+
+    type: Literal["failed"] = "failed"
+    msg_id: str
+    to: str
+
+
+class WSServerContactsChangedFrame(BaseModel):
+    """Contacts or incoming requests changed; the client refetches both lists."""
+
+    type: Literal["contacts_changed"] = "contacts_changed"
+
+
+class WSServerKeyChangedFrame(BaseModel):
+    type: Literal["key_changed"] = "key_changed"
+    user: str
 
 
 class WSServerPresenceFrame(BaseModel):

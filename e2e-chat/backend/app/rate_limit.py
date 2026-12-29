@@ -11,11 +11,17 @@ class SlidingWindowLimiter:
         self.window_seconds = window_seconds
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = Lock()
+        self._next_sweep = 0.0
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
+            # Drop idle keys once per window so attacker-chosen keys cannot pile up forever.
+            if now >= self._next_sweep:
+                for stale in [k for k, hits in self._hits.items() if not hits or hits[-1] <= cutoff]:
+                    del self._hits[stale]
+                self._next_sweep = now + self.window_seconds
             q = self._hits[key]
             while q and q[0] <= cutoff:
                 q.popleft()

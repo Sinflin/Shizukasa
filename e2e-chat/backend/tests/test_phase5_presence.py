@@ -24,7 +24,7 @@ def _add_contact(client, token: str, phone: str) -> None:
         json={"contact_phone_number": phone},
         headers={"Authorization": f"Bearer {token}"},
     )
-    assert res.status_code == 201
+    assert res.status_code == 202
 
 
 def _ws_auth(ws, token: str) -> None:

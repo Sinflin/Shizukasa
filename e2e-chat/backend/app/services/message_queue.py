@@ -10,11 +10,13 @@ from sqlalchemy.orm import Session
 
 import app.database as database
 from app.logging_config import phone_hash
-from app.models.message import QueuedMessage, Receipt
+from app.models.message import FailedReceipt, QueuedMessage, Receipt
 from app.models.user import User
 
 TTL = timedelta(days=30)
 MAX_QUEUE_PER_RECIPIENT = 1000
+# One contact must not be able to fill an inbox and lock out everybody else.
+MAX_QUEUE_PER_SENDER = 250
 MAX_CIPHERTEXT_CHARS = 8192
 BATCH_SIZE = 50
 PURGE_BATCH_SIZE = 500
@@ -56,12 +58,10 @@ def enqueue(sender: str, recipient: str, msg_id: str, ciphertext: str) -> tuple[
     now = _now()
     db = database.SessionLocal()
     try:
-        depth = (
-            db.query(func.count(QueuedMessage.id))
-            .filter(QueuedMessage.recipient_phone == recipient)
-            .scalar()
-        )
-        if depth is not None and depth >= MAX_QUEUE_PER_RECIPIENT:
+        queued = db.query(func.count(QueuedMessage.id)).filter(QueuedMessage.recipient_phone == recipient)
+        depth = queued.scalar() or 0
+        from_sender = queued.filter(QueuedMessage.sender_phone == sender).scalar() or 0
+        if depth >= MAX_QUEUE_PER_RECIPIENT or from_sender >= MAX_QUEUE_PER_SENDER:
             existing = (
                 db.query(QueuedMessage)
                 .filter(QueuedMessage.sender_phone == sender, QueuedMessage.msg_id == msg_id)
@@ -174,16 +174,30 @@ def ack(recipient: str, sender: str, msg_id: str) -> bool:
         db.close()
 
 
-def add_receipt(sender: str, recipient: str, msg_id: str) -> None:
+def delete_between(db: Session, a: str, b: str) -> None:
+    """Drop undelivered messages between two users, in the caller's transaction.
+
+    Once they are no longer mutual contacts neither side can fetch the other's key, so
+    these rows would only be redelivered and fail until they expire.
+    """
+    db.query(QueuedMessage).filter(
+        or_(
+            and_(QueuedMessage.sender_phone == a, QueuedMessage.recipient_phone == b),
+            and_(QueuedMessage.sender_phone == b, QueuedMessage.recipient_phone == a),
+        )
+    ).delete(synchronize_session=False)
+
+
+def add_receipt(sender: str, recipient: str, msg_id: str, *, failed: bool = False) -> None:
+    model = FailedReceipt if failed else Receipt
     now = _now()
     db = database.SessionLocal()
     try:
         db.add(
-            Receipt(
+            model(
                 msg_id=msg_id,
                 sender_phone=sender,
                 recipient_phone=recipient,
-                status="delivered",
                 created_at=now,
                 expires_at=now + TTL,
             )
@@ -208,19 +222,22 @@ def receipts_batch(
     sender: str,
     after: tuple[datetime, int] | None = None,
     limit: int = BATCH_SIZE,
+    *,
+    failed: bool = False,
 ) -> list[ReceiptItem]:
+    model = FailedReceipt if failed else Receipt
     db = database.SessionLocal()
     try:
-        q = db.query(Receipt).filter(Receipt.sender_phone == sender)
+        q = db.query(model).filter(model.sender_phone == sender)
         if after is not None:
             last_ts, last_id = after
             q = q.filter(
                 or_(
-                    Receipt.created_at > last_ts,
-                    and_(Receipt.created_at == last_ts, Receipt.id > last_id),
+                    model.created_at > last_ts,
+                    and_(model.created_at == last_ts, model.id > last_id),
                 )
             )
-        rows = q.order_by(Receipt.created_at.asc(), Receipt.id.asc()).limit(limit).all()
+        rows = q.order_by(model.created_at.asc(), model.id.asc()).limit(limit).all()
         return [
             ReceiptItem(
                 id=r.id,
@@ -240,14 +257,15 @@ def receipts_batch(
         db.close()
 
 
-def delete_receipts_by_ids(sender: str, receipt_ids: list[int]) -> int:
+def delete_receipts_by_ids(sender: str, receipt_ids: list[int], *, failed: bool = False) -> int:
+    model = FailedReceipt if failed else Receipt
     if not receipt_ids:
         return 0
     db = database.SessionLocal()
     try:
         n = (
-            db.query(Receipt)
-            .filter(Receipt.sender_phone == sender, Receipt.id.in_(receipt_ids))
+            db.query(model)
+            .filter(model.sender_phone == sender, model.id.in_(receipt_ids))
             .delete(synchronize_session=False)
         )
         db.commit()
@@ -286,6 +304,7 @@ def purge_expired(batch_size: int = PURGE_BATCH_SIZE) -> tuple[int, int]:
         now = _now()
         m = _delete_expired_batches(db, QueuedMessage, now, batch_size)
         r = _delete_expired_batches(db, Receipt, now, batch_size)
+        r += _delete_expired_batches(db, FailedReceipt, now, batch_size)
         return m, r
     except SQLAlchemyError:
         db.rollback()

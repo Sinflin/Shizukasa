@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shizukasa Chat</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://localhost:8000 ws://localhost:8000; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://localhost:8000 ws://localhost:8000 http://127.0.0.1:8000 ws://127.0.0.1:8000; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
 
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -64,12 +64,18 @@
     </div>
 
     <form class="add-contact" id="add-contact-form" autocomplete="off">
-      <input type="tel" id="add-contact-input" placeholder="Add contact by phone number…">
+      <input type="tel" id="add-contact-input" placeholder="Add contact, e.g. +91 98765 43210">
       <button type="submit" class="add-contact-btn" aria-label="Add contact">+</button>
     </form>
     <p class="add-contact-error" id="add-contact-error"></p>
 
+    <section class="requests-section hidden" id="requests-section" aria-label="Incoming contact requests">
+      <h3 class="requests-title">Requests</h3>
+      <ul class="requests-list" id="requests-list"></ul>
+    </section>
+
     <p class="contacts-empty" id="contacts-empty">No contacts yet. Add someone by phone number.</p>
+    <p class="contacts-empty" id="search-empty" role="status" hidden>No matching conversations.</p>
     <ul class="conversation-list" id="conversation-list"></ul>
 
     <div class="sidebar-foot">
@@ -103,7 +109,7 @@
       <div class="header-e2ee hidden" id="header-e2ee">
         <span class="e2ee-badge">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
-          <span>End-to-end encrypted</span>
+          <span class="e2ee-text">End-to-end encrypted</span>
         </span>
         <button type="button" class="verify-btn" id="verify-key-btn">Verify</button>
       </div>
@@ -112,7 +118,7 @@
     </header>
 
     <div class="storage-notice hidden" id="storage-notice" role="status">
-      <span>Keys and message history live in this browser only — clearing browser data deletes them.</span>
+      <span>Messages aren't saved. Refreshing or closing this page clears your chats.</span>
       <button type="button" class="notice-btn" id="dismiss-storage-notice">Dismiss</button>
     </div>
 
@@ -146,9 +152,6 @@
     </div>
 
     <form class="composer" id="message-form" autocomplete="off">
-      <button type="button" class="attach-btn" aria-label="Attach">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-      </button>
       <input type="text" id="message-input" placeholder="Message securely…" aria-label="Message">
       <button type="submit" class="send-btn" id="send-btn" aria-label="Send message">
         <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
@@ -171,19 +174,22 @@
 
     <form id="phone-form" class="login-form">
       <label for="phone-input">Phone number</label>
-      <input type="tel" id="phone-input" placeholder="+1 555 555 5555" autocomplete="tel" required>
+      <input type="tel" id="phone-input" placeholder="+91 98765 43210" autocomplete="tel" aria-describedby="phone-hint" required>
+      <p class="login-hint" id="phone-hint">Start with your country code, like +91, +1 or +44.</p>
       <button type="submit" class="login-btn">Send code</button>
       <p class="login-error" id="phone-error"></p>
     </form>
 
     <form id="otp-form" class="login-form hidden">
       <label for="otp-input">Enter the 6-digit code</label>
-      <input type="text" id="otp-input" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required>
+      <input type="text" id="otp-input" inputmode="numeric" maxlength="16" autocomplete="one-time-code" required>
+      <p class="login-hint" id="otp-sent-to"></p>
       <button type="submit" class="login-btn">Verify</button>
+      <button type="button" class="login-link" id="otp-resend-btn">Resend code</button>
       <button type="button" class="login-link" id="otp-back-btn">Use a different number</button>
       <p class="login-error" id="otp-error"></p>
-      <!-- DEV ONLY — shows the OTP since no SMS provider is wired in yet.
-        Delete this element and the code that fills it before shipping. -->
+      <!-- Filled only when the server returns otp_dev_only: ENV=dev with no SMS
+        provider configured. Stays empty in production. -->
       <p class="login-dev-hint" id="otp-dev-hint"></p>
     </form>
   </div>
@@ -197,6 +203,15 @@
   <div class="verify-actions">
     <button type="button" class="login-btn" id="mark-verified-btn">Mark as verified</button>
     <button type="button" class="logout-btn" id="close-verify-btn">Close</button>
+  </div>
+</dialog>
+
+<dialog class="verify-dialog" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <h2 id="confirm-title"></h2>
+  <p class="confirm-text" id="confirm-text"></p>
+  <div class="verify-actions">
+    <button type="button" class="logout-btn" id="confirm-cancel-btn">Cancel</button>
+    <button type="button" class="login-btn" id="confirm-ok-btn"></button>
   </div>
 </dialog>
 
