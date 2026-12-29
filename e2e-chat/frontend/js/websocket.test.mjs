@@ -67,7 +67,8 @@ test("permanent_fail acks the frame so the server queue is not poisoned", async 
   await tick();
 
   assert.equal(received.length, 1);
-  assert.deepEqual(sent, [{ type: "ack", msg_id: "m2", from: "+2222222222" }]);
+  // Marked failed, so the sender is not shown "delivered" for an unreadable message.
+  assert.deepEqual(sent, [{ type: "ack", msg_id: "m2", from: "+2222222222", status: "failed" }]);
   assert.ok(sock.seenIds.has("m2"));
 });
 
@@ -179,4 +180,126 @@ test("non-message frames are unaffected by ack gating", async () => {
   ]);
   assert.equal(sent.length, 0); // no acks, no wires written
   assert.equal(sock.seenIds.size, 0);
+});
+
+// ---------- Connection lifecycle, driven through a fake WebSocket ----------
+
+function lifecycle(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const RealWebSocket = globalThis.WebSocket;
+  const realLocation = globalThis.location;
+  const opened = [];
+  globalThis.location = new URL("http://127.0.0.1:3000/");
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor(url) {
+      this.url = url;
+      opened.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = 2;
+    }
+    reply(data) {
+      this.onmessage({ data: JSON.stringify(data) });
+    }
+  };
+  t.after(() => {
+    globalThis.WebSocket = RealWebSocket;
+    globalThis.location = realLocation;
+  });
+  const authFailures = [];
+  const statuses = [];
+  const chat = new ChatSocket(() => "token", {
+    onAuthFailure: (e) => authFailures.push(e),
+    onStatusChange: (s) => statuses.push(s),
+  });
+  chat.connect();
+  return { chat, opened, authFailures, statuses };
+}
+
+test("connects to the page's own loopback host", (t) => {
+  const { opened } = lifecycle(t);
+  assert.equal(opened[0].url, "ws://127.0.0.1:8000/ws");
+});
+
+test("a server outage during the handshake reconnects instead of signing out", (t) => {
+  for (const error of ["service_unavailable", "auth_timeout"]) {
+    t.mock.timers.reset();
+    const { opened, authFailures } = lifecycle(t);
+    opened[0].reply({ error });
+    opened[0].onclose({ code: 4001 });
+    assert.deepEqual(authFailures, []);
+    t.mock.timers.tick(1000);
+    assert.equal(opened.length, 2);
+  }
+});
+
+test("a rejected token reports one auth failure and does not reconnect", (t) => {
+  const { opened, authFailures } = lifecycle(t);
+  opened[0].reply({ error: "invalid_token" });
+  opened[0].onclose({ code: 4001 });
+  t.mock.timers.tick(60000);
+  assert.deepEqual(authFailures, ["invalid_token"]);
+  assert.equal(opened.length, 1);
+});
+
+test("a 4001 close on a live socket (token expired) reports one auth failure", (t) => {
+  const { opened, authFailures } = lifecycle(t);
+  opened[0].reply({ message: "authenticated" });
+  opened[0].onclose({ code: 4001 });
+  t.mock.timers.tick(60000);
+  assert.equal(authFailures.length, 1);
+  assert.equal(opened.length, 1);
+});
+
+test("disconnect cancels a pending reconnect and silences the old socket", (t) => {
+  const { chat, opened, statuses } = lifecycle(t);
+  opened[0].onclose({ code: 1006 });
+  chat.disconnect();
+  t.mock.timers.tick(60000);
+  assert.equal(opened.length, 1);
+
+  const second = lifecycleSocket(chat);
+  const seen = statuses.length;
+  chat.disconnect();
+  assert.equal(statuses.at(-1), "offline");
+  second.onclose({ code: 1000 }); // arrives late, after a replacement may be online
+  assert.equal(statuses.length, seen + 1);
+});
+
+function lifecycleSocket(chat) {
+  chat.stopped = false;
+  chat.connect();
+  return chat.socket;
+}
+
+test("failure and live-update frames reach their handlers", () => {
+  const calls = [];
+  const log = (name) => (...args) => calls.push([name, ...args]);
+  const { sock } = makeSocket({
+    onFailed: log("failed"),
+    onContactsChanged: log("contacts"),
+    onKeyChanged: log("key"),
+    onError: log("error"),
+  });
+  sock.pendingResend.set("f1", {});
+  sock.pendingResend.set("f2", {});
+  sock.pendingResend.set("f3", {});
+
+  sock._routeFrame({ type: "failed", msg_id: "f1", to: "+2222222222" });
+  sock._routeFrame({ type: "contacts_changed" });
+  sock._routeFrame({ type: "key_changed", user: "+2222222222" });
+  sock._routeFrame({ type: "error", code: "not_permitted", msg_id: "f2" });
+  sock._routeFrame({ type: "error", code: "service_unavailable", msg_id: "f3" }); // temporary: resent later
+
+  assert.deepEqual(calls.slice(0, 4), [
+    ["failed", "f1", "+2222222222"],
+    ["contacts"],
+    ["key", "+2222222222"],
+    ["failed", "f2", null],
+  ]);
+  assert.equal(calls.filter(([name]) => name === "failed").length, 2);
+  assert.deepEqual([...sock.pendingResend.keys()], ["f3"]);
 });

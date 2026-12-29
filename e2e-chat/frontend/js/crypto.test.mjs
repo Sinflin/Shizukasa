@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   classifyDecryptError,
   decryptMessage,
+  deriveChainKey,
   deriveSession,
   encryptMessage,
   exportPublic,
@@ -28,11 +29,15 @@ async function setupPair() {
   return { idA, idB, pubAB64, pubBB64, sessA, sessB };
 }
 
-test("both sides derive matching directional chain keys and non-extractable private keys", async () => {
+test("both sides derive matching root key, per-epoch chain key, and non-extractable private keys", async () => {
   const { idA, sessA, sessB } = await setupPair();
   assert.equal(idA.privateKey.extractable, false);
-  assert.deepEqual(sessA.sendChain, sessB.recvChain);
-  assert.deepEqual(sessA.recvChain, sessB.sendChain);
+  assert.equal(sessA.sendEpoch.length, 16);
+  // Root keys are opaque CryptoKeys, so compare what they derive instead of raw bytes.
+  const derivedByA = await deriveChainKey(sessA.rootKey, sessB.sendEpoch, BOB, ALICE);
+  assert.deepEqual(sessB.sendChain, derivedByA);
+  const derivedRecv = await deriveChainKey(sessB.rootKey, sessA.sendEpoch, ALICE, BOB);
+  assert.deepEqual(sessA.sendChain, derivedRecv);
 });
 
 test("encrypt/decrypt roundtrip and bidirectional ratchet", async () => {
@@ -167,4 +172,144 @@ test("fingerprint and safety number are deterministic and symmetric", async () =
   const sn2 = await safetyNumber(BOB, pubBB64, ALICE, pubAB64);
   assert.equal(sn1.length, 60);
   assert.equal(sn1, sn2);
+});
+
+test("v2 epochs: session reset on sender, cross-epoch delivery, and 5-epoch retention cap", async () => {
+  const { idA, pubBB64, sessB: initialB } = await setupPair();
+  const peerBForA = await importPeerPublic(pubBB64);
+  let sessB = initialB;
+
+  const senders = [];
+  for (let i = 0; i < 6; i += 1) {
+    senders.push(await deriveSession(idA.privateKey, peerBForA, ALICE, BOB));
+  }
+
+  // Send m0 from epoch 0, then deliver epoch 0 after epochs 1..4 arrive.
+  const e0a = await encryptMessage(senders[0], "epoch0-first", ALICE, BOB);
+  senders[0] = e0a.nextSession;
+  const e0b = await encryptMessage(senders[0], "epoch0-second", ALICE, BOB);
+  senders[0] = e0b.nextSession;
+
+  const d0a = await decryptMessage(sessB, e0a.ciphertext, ALICE, BOB);
+  sessB = d0a.nextSession;
+  assert.equal(d0a.plaintext, "epoch0-first");
+
+  // Deliver messages from epochs 1..4 (total 5 retained epochs).
+  for (let i = 1; i <= 4; i += 1) {
+    const enc = await encryptMessage(senders[i], `epoch${i}`, ALICE, BOB);
+    senders[i] = enc.nextSession;
+    const dec = await decryptMessage(sessB, enc.ciphertext, ALICE, BOB);
+    sessB = dec.nextSession;
+    assert.equal(dec.plaintext, `epoch${i}`);
+  }
+  assert.equal(Object.keys(sessB.recvEpochs).length, 5);
+
+  // Epoch 0 is still retained so its next message decrypts cleanly.
+  const d0b = await decryptMessage(sessB, e0b.ciphertext, ALICE, BOB);
+  sessB = d0b.nextSession;
+  assert.equal(d0b.plaintext, "epoch0-second");
+
+  // Delivering epoch 5 evicts the least-recently-used epoch (epoch 1), keeping cap at 5.
+  const e5 = await encryptMessage(senders[5], "epoch5", ALICE, BOB);
+  const d5 = await decryptMessage(sessB, e5.ciphertext, ALICE, BOB);
+  sessB = d5.nextSession;
+  assert.equal(d5.plaintext, "epoch5");
+  assert.equal(Object.keys(sessB.recvEpochs).length, 5);
+});
+
+test("v2 rejects legacy v1 payloads as permanent_fail and tampered epochs do not pollute recvEpochs", async () => {
+  const { sessA, sessB } = await setupPair();
+  const enc = await encryptMessage(sessA, "hello", ALICE, BOB);
+
+  const v1Bytes = Buffer.from(enc.ciphertext, "base64");
+  v1Bytes[0] = 1;
+  await assert.rejects(
+    () => decryptMessage(sessB, v1Bytes.toString("base64"), ALICE, BOB),
+    (err) => err.message === "Unsupported payload version" && classifyDecryptError(err) === "permanent_fail"
+  );
+
+  const badEpoch = Buffer.from(enc.ciphertext, "base64");
+  badEpoch[1] ^= 0x01;
+  await assert.rejects(
+    () => decryptMessage(sessB, badEpoch.toString("base64"), ALICE, BOB),
+    (err) => classifyDecryptError(err) === "permanent_fail"
+  );
+  assert.equal(Object.keys(sessB.recvEpochs).length, 0);
+});
+
+test("root key is held as a non-extractable CryptoKey so past epoch chains cannot be exported", async () => {
+  const { sessA } = await setupPair();
+  assert.equal(sessA.rootKey instanceof Uint8Array, false);
+  assert.equal(sessA.rootKey.algorithm.name, "HKDF");
+  assert.equal(sessA.rootKey.extractable, false);
+  await assert.rejects(() => crypto.subtle.exportKey("raw", sessA.rootKey));
+  // IndexedDB stores records by structured clone; the key must survive that.
+  const cloned = structuredClone(sessA);
+  await encryptMessage(cloned, "still works", ALICE, BOB);
+});
+
+test("messages from an evicted epoch cannot be replayed", async () => {
+  const { idA, pubBB64, sessB: initialB } = await setupPair();
+  const peerBForA = await importPeerPublic(pubBB64);
+  let sessB = initialB;
+  const wires = [];
+  for (let i = 0; i < 7; i += 1) {
+    const sender = await deriveSession(idA.privateKey, peerBForA, ALICE, BOB);
+    const enc = await encryptMessage(sender, `epoch${i}`, ALICE, BOB);
+    wires.push(enc.ciphertext);
+    sessB = (await decryptMessage(sessB, enc.ciphertext, ALICE, BOB)).nextSession;
+  }
+  assert.equal(Object.keys(sessB.recvEpochs).length, 5);
+  for (const wire of wires) {
+    await assert.rejects(
+      () => decryptMessage(sessB, wire, ALICE, BOB),
+      (err) => classifyDecryptError(err) === "permanent_fail"
+    );
+  }
+  assert.equal(sessB.retiredEpochs.length, 2);
+
+  // Forged epochs never authenticate, so they must not enter either record.
+  const forged = Buffer.from(wires[6], "base64");
+  forged[3] ^= 0xff;
+  await assert.rejects(() => decryptMessage(sessB, forged.toString("base64"), ALICE, BOB));
+  assert.equal(sessB.retiredEpochs.length, 2);
+  assert.equal(Object.keys(sessB.recvEpochs).length, 5);
+});
+
+test("a failed decrypt leaves the input session untouched, including cached skipped keys", async () => {
+  const { sessA, sessB } = await setupPair();
+  const m0 = await encryptMessage(sessA, "zero", ALICE, BOB);
+  const m1 = await encryptMessage(m0.nextSession, "one", ALICE, BOB);
+  const afterM1 = (await decryptMessage(sessB, m1.ciphertext, ALICE, BOB)).nextSession;
+
+  const tampered = Buffer.from(m0.ciphertext, "base64");
+  tampered[tampered.length - 1] ^= 0x01;
+  const before = structuredClone(afterM1.recvEpochs);
+  await assert.rejects(() => decryptMessage(afterM1, tampered.toString("base64"), ALICE, BOB));
+  assert.deepEqual(afterM1.recvEpochs, before);
+  assert.equal((await decryptMessage(afterM1, m0.ciphertext, ALICE, BOB)).plaintext, "zero");
+});
+
+test("a failed decrypt that overflows the skipped-key cache does not wipe the caller's keys", async () => {
+  const { sessA, sessB } = await setupPair();
+  let sender = sessA;
+  const wires = [];
+  for (let i = 0; i < 160; i += 1) {
+    const enc = await encryptMessage(sender, `m${i}`, ALICE, BOB);
+    sender = enc.nextSession;
+    wires.push(enc.ciphertext);
+  }
+  const state = (await decryptMessage(sessB, wires[50], ALICE, BOB)).nextSession;
+  const tampered = Buffer.from(wires[159], "base64");
+  tampered[tampered.length - 1] ^= 0x01;
+  await assert.rejects(() => decryptMessage(state, tampered.toString("base64"), ALICE, BOB));
+  assert.equal((await decryptMessage(state, wires[0], ALICE, BOB)).plaintext, "m0");
+});
+
+test("payloads that are not valid base64 fail permanently instead of being redelivered forever", async () => {
+  const { sessB } = await setupPair();
+  await assert.rejects(
+    () => decryptMessage(sessB, "not*base64*", ALICE, BOB),
+    (err) => classifyDecryptError(err) === "permanent_fail"
+  );
 });

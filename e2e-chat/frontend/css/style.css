@@ -144,11 +144,22 @@ svg {
 .conversation-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px;
   border-radius: var(--radius-md);
-  cursor: pointer;
   transition: background 0.12s ease;
+}
+
+.convo-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0 10px 10px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: inherit;
+  text-align: left;
 }
 
 .conversation-item:hover {
@@ -157,11 +168,6 @@ svg {
 
 .conversation-item.active {
   background: var(--accent-soft);
-}
-
-.conversation-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .avatar {
@@ -205,6 +211,22 @@ svg {
   font-size: 11px;
   color: var(--ink-faint);
   white-space: nowrap;
+}
+
+.convo-unread {
+  flex-shrink: 0;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--paper);
+  font-size: 11px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.convo-unread[hidden] {
+  display: none;
 }
 
 .convo-preview {
@@ -265,6 +287,9 @@ svg {
   font-family: var(--font-display);
   font-size: 16px;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .header-status {
@@ -311,14 +336,16 @@ svg {
   background-image:
     radial-gradient(ellipse at top right, rgba(0,0,0,0.02), transparent 45%),
     url("../assets/branch.svg"),
+    /* same box as the mountains: fades out their straight left edge */
+    linear-gradient(to right, var(--paper), transparent 45%),
     url("../assets/mountains.svg");
-  background-repeat: no-repeat, no-repeat, no-repeat;
-  background-position: top right, top -20px left -30px, bottom -30px right -60px;
-  background-size: auto, 260px auto, 560px auto;
+  background-repeat: no-repeat;
+  background-position: top right, top -20px left -30px, bottom -30px right -60px, bottom -30px right -60px;
+  background-size: auto, 260px auto, 560px 272px, 560px 272px;
   /* 'scroll' (the default) pins the art to the panel itself rather than the
      message content, so it reads as wallpaper instead of drifting with each
      new message — swap for 'local' if you'd rather it move with the thread. */
-  background-attachment: scroll, scroll, scroll;
+  background-attachment: scroll;
 }
 
 /* To swap in real artwork later (e.g. smoke.jpg / envelope.jpg from the
@@ -398,6 +425,10 @@ svg {
   stroke: var(--ink-faint);
 }
 
+.message .meta .not-delivered {
+  color: #a35050;
+}
+
 .message .meta .tick-double {
   width: 17px;
 }
@@ -420,19 +451,6 @@ svg {
   padding: 14px 24px;
   border-top: 1px solid var(--line);
   background: var(--paper);
-}
-
-.attach-btn {
-  background: none;
-  border: none;
-  color: var(--ink-soft);
-  padding: 6px;
-  border-radius: 50%;
-  display: flex;
-}
-
-.attach-btn:hover {
-  background: var(--line-soft);
 }
 
 #message-input {
@@ -613,6 +631,12 @@ input:focus-visible {
   padding: 2px;
 }
 
+.login-link:disabled {
+  color: var(--ink-faint);
+  text-decoration: none;
+  cursor: default;
+}
+
 .login-error {
   color: #a35050;
   font-size: 12.5px;
@@ -620,6 +644,7 @@ input:focus-visible {
   margin: 0;
 }
 
+.login-hint,
 .login-dev-hint {
   font-size: 12px;
   color: var(--ink-faint);
@@ -731,10 +756,13 @@ input:focus-visible {
 }
 
 .convo-remove-btn {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
   border: none;
   background: none;
-  padding: 0 4px;
-  font-size: 14px;
+  padding: 0;
+  font-size: 16px;
   line-height: 1;
 }
 
@@ -916,6 +944,12 @@ input:focus-visible {
   word-break: break-all;
 }
 
+.confirm-text {
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
 .verify-actions {
   display: flex;
   justify-content: flex-end;
@@ -924,7 +958,7 @@ input:focus-visible {
 
 .toast {
   position: fixed;
-  bottom: 24px;
+  bottom: 88px; /* clear of the message box */
   left: 50%;
   transform: translateX(-50%) translateY(16px);
   padding: 10px 18px;
@@ -941,4 +975,50 @@ input:focus-visible {
 .toast.visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+/* ============================================================
+   Small screens. Last in the file so it wins over the base rules above.
+   ============================================================ */
+@media (max-width: 760px) {
+  /* Off-screen must also mean out of the tab order. */
+  .sidebar.hidden {
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0s 0.2s;
+  }
+
+  .thread-header {
+    padding: 10px 12px;
+  }
+
+  .header-e2ee {
+    flex-shrink: 0;
+  }
+
+  /* Only the lock fits next to a phone number; screen readers still get the text. */
+  .e2ee-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .back-btn,
+  .convo-remove-btn {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .verify-btn,
+  .request-btn,
+  .foot-btn,
+  .logout-btn {
+    min-height: 40px;
+    padding-inline: 12px;
+  }
 }

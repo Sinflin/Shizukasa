@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
@@ -18,7 +18,9 @@ from app.schemas.contact import (
     ContactRequestResponse,
     ContactResponse,
 )
+from app.services import message_queue as mq
 from app.services.contacts import is_blocked
+from app.websocket.chat_socket import notify_contacts_changed
 
 router = APIRouter(prefix="/contacts", tags=["contacts"])
 log = logging.getLogger("chat")
@@ -40,6 +42,7 @@ def _count_owner_contacts(db: Session, owner_phone: str) -> int:
 @router.post("/add", response_model=ContactActionResponse, status_code=status.HTTP_202_ACCEPTED)
 def add_contact(
     payload: AddContactRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -78,6 +81,8 @@ def add_contact(
         log.exception("contact_add_failed", extra={"event": "contact_add_failed", "user": phone_hash(me)})
         raise HTTPException(status_code=500, detail="Failed to add contact")
 
+    # Runs after the response, so its timing doesn't reveal whether the target is registered.
+    background_tasks.add_task(notify_contacts_changed, target)
     log.info("contact_request_sent", extra={"event": "contact_request_sent", "user": phone_hash(me)})
     return ContactActionResponse(message=_UNIFORM_ADD_MESSAGE)
 
@@ -139,7 +144,8 @@ def list_contact_requests(current_user: User = Depends(get_current_user), db: Se
 
 @router.post("/requests/{phone}/accept", response_model=ContactResponse)
 def accept_contact_request(
-    phone: str = Path(..., min_length=4, max_length=15, pattern=PHONE_PATTERN),
+    background_tasks: BackgroundTasks,
+    phone: str = Path(..., min_length=4, max_length=16, pattern=PHONE_PATTERN),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -178,13 +184,14 @@ def accept_contact_request(
         log.exception("contact_accept_failed", extra={"event": "contact_accept_failed", "user": phone_hash(me)})
         raise HTTPException(status_code=500, detail="Failed to accept request")
 
+    background_tasks.add_task(notify_contacts_changed, phone)
     log.info("contact_accepted", extra={"event": "contact_accepted", "user": phone_hash(me)})
     return ContactResponse(contact_phone_number=reciprocal.contact_phone, added_at=reciprocal.added_at)
 
 
 @router.post("/requests/{phone}/decline", response_model=ContactActionResponse)
 def decline_contact_request(
-    phone: str = Path(..., min_length=4, max_length=15, pattern=PHONE_PATTERN),
+    phone: str = Path(..., min_length=4, max_length=16, pattern=PHONE_PATTERN),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -195,6 +202,7 @@ def decline_contact_request(
         db.query(Contact).filter(Contact.owner_phone == phone, Contact.contact_phone == me).delete(
             synchronize_session=False
         )
+        mq.delete_between(db, me, phone)
         db.add(ContactBlock(id=f"{me}:{phone}", blocker_phone=me, blocked_phone=phone))
         db.commit()
     except IntegrityError:
@@ -202,6 +210,7 @@ def decline_contact_request(
         db.query(Contact).filter(Contact.owner_phone == phone, Contact.contact_phone == me).delete(
             synchronize_session=False
         )
+        mq.delete_between(db, me, phone)
         db.commit()
     except SQLAlchemyError:
         db.rollback()
@@ -214,7 +223,8 @@ def decline_contact_request(
 
 @router.delete("/{phone}", response_model=ContactActionResponse)
 def remove_contact(
-    phone: str = Path(..., min_length=4, max_length=15, pattern=PHONE_PATTERN),
+    background_tasks: BackgroundTasks,
+    phone: str = Path(..., min_length=4, max_length=16, pattern=PHONE_PATTERN),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -226,11 +236,13 @@ def remove_contact(
                 (Contact.owner_phone == phone) & (Contact.contact_phone == me),
             )
         ).delete(synchronize_session=False)
+        mq.delete_between(db, me, phone)
         db.commit()
     except SQLAlchemyError:
         db.rollback()
         log.exception("contact_remove_failed", extra={"event": "contact_remove_failed", "user": phone_hash(me)})
         raise HTTPException(status_code=500, detail="Failed to remove contact")
 
+    background_tasks.add_task(notify_contacts_changed, phone)
     log.info("contact_removed", extra={"event": "contact_removed", "user": phone_hash(me)})
     return ContactActionResponse(message="Contact removed")

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import logging
+
 from fastapi import WebSocket
 
 import app.metrics as metrics
 from app.logging_config import phone_hash
 
 log = logging.getLogger("chat")
+
+# A client that stops reading must not stall whoever is messaging it.
+SEND_TIMEOUT_SEC = 5.0
 
 
 class MessageBroker(abc.ABC):
@@ -18,6 +23,9 @@ class MessageBroker(abc.ABC):
 
     @abc.abstractmethod
     def disconnect(self, user_id: str, websocket: WebSocket) -> bool: ...
+
+    @abc.abstractmethod
+    def is_current(self, user_id: str, websocket: WebSocket) -> bool: ...
 
     @abc.abstractmethod
     def is_online(self, user_id: str) -> bool: ...
@@ -31,13 +39,14 @@ class ConnectionManager(MessageBroker):
         self.active_connections: dict[str, WebSocket] = {}
 
     async def register(self, user_id: str, websocket: WebSocket) -> None:
-        if user_id in self.active_connections:
-            old = self.active_connections[user_id]
+        # Swap before awaiting: a concurrent login must see this socket so it can close it.
+        old = self.active_connections.get(user_id)
+        self.active_connections[user_id] = websocket
+        if old is not None and old is not websocket:
             try:
-                await old.close(code=4002)
+                await asyncio.wait_for(old.close(code=4002), timeout=SEND_TIMEOUT_SEC)
             except Exception:
                 pass
-        self.active_connections[user_id] = websocket
 
     def disconnect(self, user_id: str, websocket: WebSocket) -> bool:
         # Only remove OUR socket — a newer login may already have replaced it.
@@ -45,6 +54,9 @@ class ConnectionManager(MessageBroker):
             del self.active_connections[user_id]
             return True
         return False
+
+    def is_current(self, user_id: str, websocket: WebSocket) -> bool:
+        return self.active_connections.get(user_id) is websocket
 
     def is_online(self, user_id: str) -> bool:
         return user_id in self.active_connections
@@ -54,7 +66,7 @@ class ConnectionManager(MessageBroker):
         if ws is None:
             return False
         try:
-            await ws.send_text(message)
+            await asyncio.wait_for(ws.send_text(message), timeout=SEND_TIMEOUT_SEC)
             return True
         except Exception:
             metrics.inc("push_failures")

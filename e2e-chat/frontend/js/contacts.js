@@ -37,8 +37,8 @@ export async function fetchContactRequests() {
   return res.json();
 }
 
-export async function acceptContactRequest(phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
+// The phones below come from the server, so they are used exactly as received.
+export async function acceptContactRequest(phone) {
   const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/accept`, {
     method: "POST",
   });
@@ -49,8 +49,7 @@ export async function acceptContactRequest(phoneNumber) {
   return res.json();
 }
 
-export async function declineContactRequest(phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
+export async function declineContactRequest(phone) {
   const res = await authedFetch(`${apiBase()}/contacts/requests/${encodeURIComponent(phone)}/decline`, {
     method: "POST",
   });
@@ -61,8 +60,7 @@ export async function declineContactRequest(phoneNumber) {
   return res.json();
 }
 
-export async function removeContact(phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
+export async function removeContact(phone) {
   const res = await authedFetch(`${apiBase()}/contacts/${encodeURIComponent(phone)}`, {
     method: "DELETE",
   });

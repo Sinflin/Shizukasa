@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 from datetime import datetime, timezone
+
+from app.config import settings
 
 _RESERVED_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()) | {
     "message",
@@ -39,5 +42,6 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
 
 
 def phone_hash(phone: str) -> str:
-    # Log only a truncated digest so raw phone numbers never appear in logs.
-    return hashlib.sha256(phone.encode("utf-8")).hexdigest()[:12]
+    # Keyed, because a plain hash of a phone number is reversed by hashing every number.
+    key = b"log-phone-hash:" + settings.secret_key.encode("utf-8")
+    return hmac.new(key, phone.encode("utf-8"), hashlib.sha256).hexdigest()[:12]

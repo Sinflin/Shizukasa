@@ -1,37 +1,62 @@
 import re
+import unicodedata
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, Field
+from pydantic_core import PydanticCustomError
 
-PHONE_PATTERN = r"^\+?\d+$"
+# E.164: "+", country code, subscriber number; 15 digits at most. The country code is
+# required because national numbers cannot be routed and repeat across countries, so
+# two people could otherwise share one account. [0-9], since \d also matches other scripts.
+PHONE_PATTERN = r"^\+[1-9][0-9]{6,14}$"
+PHONE_MAX_LENGTH = 16
 
-# Raw user input may contain separators (spaces, dashes, parentheses) as long as
-# it looks E.164-ish; a before-validator normalizes it before strict validation.
-LOOSE_PHONE_PATTERN = r"^\+?[0-9][0-9\s\-()]{3,19}$"
+_MAX_RAW_LENGTH = 64
 
-_PHONE_SEPARATORS = re.compile(r"[\s\-()]")
+
+def _ascii_digits(raw: str) -> str:
+    return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in raw)
+
+
+def _is_separator(ch: str) -> bool:
+    # Pd: every kind of dash. Cf: invisible marks that come along when pasting
+    # numbers from contact apps or right-to-left text.
+    return ch.isspace() or ch in "()." or unicodedata.category(ch) in ("Pd", "Cf")
 
 
 def normalize_phone(raw: str) -> str:
-    """Validate loose E.164-ish input and strip spaces/dashes/parentheses.
+    """Reduce human-formatted international input to canonical E.164."""
+    if not isinstance(raw, str) or len(raw) > _MAX_RAW_LENGTH:
+        raise ValueError("Enter a valid phone number, e.g. +91 98765 43210")
+    phone = "".join(ch for ch in _ascii_digits(raw).replace("\uff0b", "+") if not _is_separator(ch))
+    if phone.startswith("00"):
+        phone = "+" + phone[2:]
+    if re.fullmatch(r"[0-9]+", phone):
+        raise ValueError("Include your country code, e.g. +91 98765 43210")
+    if not re.fullmatch(PHONE_PATTERN, phone):
+        raise ValueError("Enter a valid phone number, e.g. +91 98765 43210")
+    return phone
 
-    Keeps an optional leading "+" so normalized numbers remain comparable with
-    the strict PHONE_PATTERN used everywhere else (WS frames, path params, DB).
-    """
-    if not isinstance(raw, str) or not re.fullmatch(LOOSE_PHONE_PATTERN, raw):
-        raise ValueError(
-            "phone_number must be 4-20 digits optionally prefixed with '+' "
-            "(spaces, dashes and parentheses are allowed)"
-        )
-    return _PHONE_SEPARATORS.sub("", raw)
+
+def _validate_phone(value: object) -> str:
+    try:
+        return normalize_phone(value)  # type: ignore[arg-type]
+    except ValueError as exc:
+        # A custom error keeps pydantic's "Value error, " prefix out of the UI.
+        raise PydanticCustomError("phone_number", str(exc)) from None
+
+
+def _normalize_otp(value: object) -> object:
+    return "".join(_ascii_digits(value).split()) if isinstance(value, str) else value
+
+
+PhoneNumber = Annotated[
+    str, BeforeValidator(_validate_phone), Field(max_length=PHONE_MAX_LENGTH, pattern=PHONE_PATTERN)
+]
 
 
 class RequestOTPRequest(BaseModel):
-    phone_number: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
-
-    @field_validator("phone_number", mode="before")
-    @classmethod
-    def _normalize_phone(cls, value: str) -> str:
-        return normalize_phone(value)
+    phone_number: PhoneNumber
 
 
 class RequestOTPResponse(BaseModel):
@@ -40,13 +65,8 @@ class RequestOTPResponse(BaseModel):
 
 
 class VerifyOTPRequest(BaseModel):
-    phone_number: str = Field(..., min_length=4, max_length=15, pattern=PHONE_PATTERN)
-    otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
-
-    @field_validator("phone_number", mode="before")
-    @classmethod
-    def _normalize_phone(cls, value: str) -> str:
-        return normalize_phone(value)
+    phone_number: PhoneNumber
+    otp: Annotated[str, BeforeValidator(_normalize_otp), Field(pattern=r"^[0-9]{6}$")]
 
 
 class TokenResponse(BaseModel):

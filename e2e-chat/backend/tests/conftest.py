@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -9,6 +10,11 @@ from sqlalchemy.orm import sessionmaker
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+# Tests must never inherit a real deployment's .env: no live SMS, no real DB.
+os.environ["ENV"] = "dev"
+os.environ["SMS_PROVIDER"] = ""
+os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import app.database as database  # noqa: E402
 import app.main as main_mod  # noqa: E402
@@ -49,6 +55,7 @@ def client(tmp_path):
     chat_socket._last_seen_mem.clear()
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
+    auth_router._ip_verify_limiter.reset()
     contact_router._add_contact_limiter.reset()
     contact_router._daily_add_contact_limiter.reset()
     users_router._key_upload_limiter.reset()
@@ -62,6 +69,7 @@ def client(tmp_path):
     chat_socket._last_seen_mem.clear()
     auth_router._phone_otp_limiter.reset()
     auth_router._ip_otp_limiter.reset()
+    auth_router._ip_verify_limiter.reset()
     contact_router._add_contact_limiter.reset()
     contact_router._daily_add_contact_limiter.reset()
     users_router._key_upload_limiter.reset()

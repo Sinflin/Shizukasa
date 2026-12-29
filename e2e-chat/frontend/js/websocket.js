@@ -1,7 +1,12 @@
 // Handles the raw WebSocket connection to the backend.
 // No UI logic lives here — this file only talks to the network.
 
+import { wsUrl } from "./api-base.js";
+
 const NO_RECONNECT_CODES = new Set([4001, 4002, 4003, 1009]);
+
+// Handshake failures that say nothing about the token: retry with backoff.
+const TRANSIENT_AUTH_ERRORS = new Set(["service_unavailable", "auth_timeout"]);
 
 const PERMANENT_ERROR_CODES = new Set([
   "not_permitted",
@@ -26,19 +31,35 @@ const MAX_SEEN = 500;
 export class ChatSocket {
   constructor(
     getAccessToken,
-    { onMessage, onSent, onDelivered, onPresence, onTyping, onStatusChange, onAuthFailure, onError }
+    {
+      onMessage,
+      onSent,
+      onDelivered,
+      onFailed,
+      onPresence,
+      onTyping,
+      onContactsChanged,
+      onKeyChanged,
+      onStatusChange,
+      onAuthFailure,
+      onError,
+    }
   ) {
     this.getAccessToken = getAccessToken;
     this.onMessage = onMessage || (() => {});
     this.onSent = onSent || (() => {});
     this.onDelivered = onDelivered || (() => {});
+    this.onFailed = onFailed || (() => {});
     this.onPresence = onPresence || (() => {});
     this.onTyping = onTyping || (() => {});
+    this.onContactsChanged = onContactsChanged || (() => {});
+    this.onKeyChanged = onKeyChanged || (() => {});
     this.onStatusChange = onStatusChange || (() => {});
     this.onAuthFailure = onAuthFailure || (() => {});
     this.onError = onError || (() => {});
     this.socket = null;
     this.reconnectAttempts = 0;
+    this.reconnectTimer = null;
     this.authenticated = false;
     this.stopped = false;
     this.pendingResend = new Map();
@@ -48,21 +69,12 @@ export class ChatSocket {
 
   connect() {
     if (this.stopped) return;
-
-    let protocol;
-    let host;
-    if (location.protocol === "file:" || !location.hostname) {
-      protocol = "ws";
-      host = "localhost:8000";
-    } else {
-      protocol = location.protocol === "https:" ? "wss" : "ws";
-      host = `${location.hostname}:8000`;
-    }
-
+    clearTimeout(this.reconnectTimer);
     this.onStatusChange("connecting");
     this.authenticated = false;
 
-    const sock = new WebSocket(`${protocol}://${host}/ws`);
+    const sock = new WebSocket(wsUrl());
+    let transientAuthError = false;
     this.socket = sock;
 
     sock.onopen = () => {
@@ -80,6 +92,12 @@ export class ChatSocket {
       }
 
       if (!this.authenticated) {
+        if (TRANSIENT_AUTH_ERRORS.has(data.error)) {
+          console.warn("[websocket] handshake failed, will retry:", data.error);
+          transientAuthError = true; // onclose schedules the reconnect
+          sock.close();
+          return;
+        }
         if (data.error) {
           console.error("[websocket] auth failed:", data.error);
           this.stopped = true;
@@ -100,7 +118,7 @@ export class ChatSocket {
     sock.onclose = (event) => {
       if (this.socket !== sock) return;
       this.onStatusChange("offline");
-      if (NO_RECONNECT_CODES.has(event.code)) {
+      if (NO_RECONNECT_CODES.has(event.code) && !transientAuthError) {
         const wasStopped = this.stopped;
         this.stopped = true;
         console.warn(`[websocket] closed (${event.code}) — not reconnecting`);
@@ -128,8 +146,8 @@ export class ChatSocket {
         this.inFlight.add(data.msg_id);
         // The ack is deferred until onMessage reports the frame was fully
         // handled ("ok": decrypted AND persisted) or is permanently
-        // undecryptable ("permanent_fail": render placeholder, ack anyway so
-        // the queue is not poisoned). On "retry" — or a thrown error — nothing
+        // undecryptable ("permanent_fail": render placeholder, ack as failed so
+        // the queue is not poisoned and the sender is told). On "retry" — or a thrown error — nothing
         // is acked or remembered and the server redelivers on a later connect.
         // Invoking the handler inside the chain also converts synchronous
         // throws into rejections so inFlight is always cleaned up.
@@ -139,7 +157,7 @@ export class ChatSocket {
             if (result === "ok" || result === "permanent_fail") {
               if (this.seenIds.size >= MAX_SEEN) this.seenIds.clear();
               this.seenIds.add(data.msg_id);
-              this._sendAck(data.msg_id, data.from);
+              this._sendAck(data.msg_id, data.from, result === "permanent_fail");
             }
           })
           .catch(() => {})
@@ -153,6 +171,16 @@ export class ChatSocket {
         this.pendingResend.delete(data.msg_id);
         this.onDelivered(data.msg_id, data.to);
         break;
+      case "failed":
+        this.pendingResend.delete(data.msg_id);
+        this.onFailed(data.msg_id, data.to);
+        break;
+      case "contacts_changed":
+        this.onContactsChanged();
+        break;
+      case "key_changed":
+        this.onKeyChanged(data.user);
+        break;
       case "presence":
         this.onPresence(data);
         break;
@@ -162,6 +190,7 @@ export class ChatSocket {
       case "error":
         if (data.msg_id && PERMANENT_ERROR_CODES.has(data.code)) {
           this.pendingResend.delete(data.msg_id);
+          this.onFailed(data.msg_id, null); // rejected by the server, onError says why
         }
         this.onError(ERROR_MESSAGES[data.code] || data.code);
         break;
@@ -170,9 +199,9 @@ export class ChatSocket {
     }
   }
 
-  _sendAck(msgId, from) {
+  _sendAck(msgId, from, failed = false) {
     if (this.socket && this.socket.readyState === WebSocket.OPEN && this.authenticated) {
-      this.socket.send(JSON.stringify({ type: "ack", msg_id: msgId, from }));
+      this.socket.send(JSON.stringify({ type: "ack", msg_id: msgId, from, ...(failed && { status: "failed" }) }));
     }
   }
 
@@ -199,12 +228,20 @@ export class ChatSocket {
   scheduleReconnect() {
     const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 10000);
     this.reconnectAttempts += 1;
-    setTimeout(() => this.connect(), delay);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => this.connect(), delay);
   }
 
   disconnect() {
     this.stopped = true;
-    if (this.socket) this.socket.close();
+    clearTimeout(this.reconnectTimer);
+    const sock = this.socket;
+    // Detach first: a late close event must not mark a replacement as offline.
+    this.socket = null;
+    if (sock) {
+      sock.close();
+      this.onStatusChange("offline");
+    }
   }
 
   send(to, ciphertext) {

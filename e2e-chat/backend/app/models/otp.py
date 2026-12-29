@@ -6,7 +6,7 @@ class OTPRequest(Base):
     __tablename__ = "otp_requests"
 
     id = Column(Integer, primary_key=True, index=True)
-    phone_number = Column(String(15), nullable=False, index=True)
+    phone_number = Column(String(16), nullable=False, index=True)
     otp_hash = Column(String(64), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     is_used = Column(Boolean, default=False, nullable=False)

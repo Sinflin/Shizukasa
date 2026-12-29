@@ -183,10 +183,12 @@ def test_non_contact_send_rejected_without_enumeration(client):
 
         # One-way add is not enough; both sides must add each other (mutual consent).
         _add_contact(client, tok_b, "+1111111111")
+        assert json.loads(ws_a.receive_text()) == {"type": "contacts_changed"}
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc-oneway", "to": "+2222222222", "ciphertext": "nope"}))
         assert json.loads(ws_a.receive_text())["code"] == "not_permitted"
 
         _add_contact(client, tok_a, "+2222222222")
+        assert json.loads(ws_b.receive_text()) == {"type": "contacts_changed"}
         ws_a.send_text(json.dumps({"type": "send", "msg_id": "nc3", "to": "+2222222222", "ciphertext": "now-ok"}))
         assert json.loads(ws_a.receive_text()) == {"type": "sent", "msg_id": "nc3"}
         assert json.loads(ws_b.receive_text())["ciphertext"] == "now-ok"
@@ -210,18 +212,12 @@ def test_otp_lockout_prior_invalidation_and_env_omission(client, monkeypatch):
     locked = client.post("/auth/verify-otp", json={"phone_number": "+1111111111", "otp": otp2})
     assert locked.status_code == 429
 
-    monkeypatch.setattr("app.routers.auth.settings.env", "prod")
-    # In prod the OTP is no longer echoed and an SMS provider is required;
-    # without SMS_PROVIDER configured the stub fails closed with 503.
+    monkeypatch.setattr("app.config.settings.env", "prod")
+    # In prod the OTP is no longer echoed, and without a delivery provider the
+    # request fails closed (delivery itself is covered in test_otp_delivery.py).
     r_prod = client.post("/auth/request-otp", json={"phone_number": "+12223334444"})
     assert r_prod.status_code == 503
     assert "otp_dev_only" not in r_prod.json()
-
-    # With a provider configured, the request succeeds and still omits the code.
-    monkeypatch.setattr("app.routers.auth.settings.sms_provider", "stub")
-    r_prod2 = client.post("/auth/request-otp", json={"phone_number": "+12223334444"})
-    assert r_prod2.status_code == 200
-    assert "otp_dev_only" not in r_prod2.json()
 
 
 def test_otp_request_rate_limits(client):
