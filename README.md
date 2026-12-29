@@ -12,6 +12,18 @@ sync) at a much smaller scale.
 
 ---
 
+## Screenshots
+
+![Landing page with the Shizukasa title over an ink-wash background](docs/screenshots/landing.png)
+
+![Chat between two contacts, with delivery ticks and an unread count in the sidebar](docs/screenshots/chat.png)
+
+| Compare safety numbers | Sign in with a phone number | On a phone |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/verify.png" alt="Dialog showing a 60-digit safety number to compare" width="360"> | <img src="docs/screenshots/login.png" alt="Sign-in form asking for a phone number with country code" width="360"> | <img src="docs/screenshots/chat-phone.png" alt="A chat on a phone-sized screen" width="180"> |
+
+---
+
 ## Quick start
 
 You need Python (tested with 3.12). No SMS account is needed: with `ENV=dev`, login codes are
