@@ -398,4 +398,4 @@ node .output/server/index.mjs
 
 ## License
 
-_Not yet decided._
+Released under the [MIT License](LICENSE).
