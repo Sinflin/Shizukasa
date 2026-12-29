@@ -11,13 +11,13 @@ export const Route = createFileRoute("/")({
       {
         name: "description",
         content:
-          "Shizukasa is an end-to-end encrypted one-on-one messaging app. No data stored, no noise — a story unfolds in the blank space.",
+          "Shizukasa is an end-to-end encrypted one-on-one messaging app. No chat history, no noise — a story unfolds in the blank space.",
       },
       { property: "og:title", content: "Shizukasa — Private conversations, only between you two." },
       {
         property: "og:description",
         content:
-          "End-to-end encrypted, one-on-one only, no data stored. Quiet, private messaging inspired by Ma — the space between.",
+          "End-to-end encrypted, one-on-one only, no chat history. Quiet, private messaging inspired by Ma — the space between.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -26,11 +26,14 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
+// The chat app is served next to this site. In development it runs on its own port (see README).
+const CHAT_URL = import.meta.env.DEV ? "http://localhost:3000/" : "/chat/";
+
 const FEATURES = [
   { icon: Lock, label: "End-to-End Encrypted" },
   { icon: User, label: "One-on-One Only" },
-  { icon: EyeOff, label: "No Data Stored" },
-  { icon: CheckCheck, label: "Read Receipts" },
+  { icon: EyeOff, label: "No Chat History" },
+  { icon: CheckCheck, label: "Delivery Receipts" },
 ];
 
 function useJstTime() {
@@ -79,9 +82,12 @@ function Index() {
   const rootRef = useReveal();
 
   return (
-    <div ref={rootRef} className="min-h-screen bg-background text-foreground font-sans antialiased overflow-x-clip">
+    <div
+      ref={rootRef}
+      className="min-h-screen bg-background text-foreground font-sans antialiased overflow-x-clip"
+    >
       {/* ————— Top nav ————— */}
-      <header className="fixed inset-x-0 top-0 z-40">
+      <header className="fixed inset-x-0 top-0 z-40 bg-background/85 backdrop-blur-sm">
         <nav className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5 text-[11px] tracking-[0.22em] uppercase text-muted-foreground">
           <a
             href="#top"
@@ -97,7 +103,10 @@ function Index() {
       </header>
 
       {/* ————— Section 1 · Hero ————— */}
-      <section id="top" className="relative flex min-h-screen flex-col items-center justify-center px-6">
+      <section
+        id="top"
+        className="relative flex min-h-screen flex-col items-center justify-center px-6"
+      >
         {/* Ink-wash smoke bleeding from the top */}
         <img
           src={smoke}
@@ -122,14 +131,23 @@ function Index() {
           <h1 className="reveal font-serif text-[clamp(4rem,14vw,11rem)] font-semibold leading-[0.95] tracking-tight">
             Shizukasa
           </h1>
-          <p className="reveal mt-6 font-serif text-[clamp(1.25rem,3vw,2rem)] italic text-muted-foreground" style={{ transitionDelay: "120ms" }}>
+          <p
+            className="reveal mt-6 font-serif text-[clamp(1.25rem,3vw,2rem)] italic text-muted-foreground"
+            style={{ transitionDelay: "120ms" }}
+          >
             Private conversations, only between you two.
           </p>
-          <p className="reveal mt-3 text-xs tracking-[0.3em] uppercase text-muted-foreground/70" style={{ transitionDelay: "200ms" }}>
+          <p
+            className="reveal mt-3 text-xs tracking-[0.3em] uppercase text-muted-foreground/70"
+            style={{ transitionDelay: "200ms" }}
+          >
             物語は、余白で進む。
           </p>
 
-          <ul className="reveal mt-16 grid grid-cols-1 gap-x-12 gap-y-4 text-left text-sm text-muted-foreground sm:grid-cols-2" style={{ transitionDelay: "300ms" }}>
+          <ul
+            className="reveal mt-16 grid grid-cols-1 gap-x-12 gap-y-4 text-left text-sm text-muted-foreground sm:grid-cols-2"
+            style={{ transitionDelay: "300ms" }}
+          >
             {FEATURES.map(({ icon: Icon, label }) => (
               <li key={label} className="flex items-center gap-3">
                 <Icon size={15} strokeWidth={1.5} className="text-foreground/70" />
@@ -142,9 +160,12 @@ function Index() {
 
       {/* ————— Center divider · CTA ————— */}
       <section className="relative flex flex-col items-center px-6 py-28">
-        <span aria-hidden className="h-24 w-px bg-gradient-to-b from-transparent via-border to-foreground/40" />
+        <span
+          aria-hidden
+          className="h-24 w-px bg-gradient-to-b from-transparent via-border to-foreground/40"
+        />
         <a
-          href="https://chat.yourdomain.com"
+          href={CHAT_URL}
           className="cta-glow reveal mt-14 inline-flex items-center gap-3 rounded-full bg-primary px-12 py-5 text-base font-medium tracking-[0.06em] text-primary-foreground"
         >
           Start Chatting
@@ -153,7 +174,10 @@ function Index() {
         <p className="mt-8 text-[11px] tracking-[0.3em] uppercase text-muted-foreground/70">
           Scroll ↓
         </p>
-        <span aria-hidden className="mt-14 h-24 w-px bg-gradient-to-b from-foreground/40 via-border to-transparent" />
+        <span
+          aria-hidden
+          className="mt-14 h-24 w-px bg-gradient-to-b from-foreground/40 via-border to-transparent"
+        />
       </section>
 
       {/* ————— Section 2 · Contact / Footer ————— */}
