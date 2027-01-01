@@ -31,10 +31,15 @@ _add_contact_limiter = SlidingWindowLimiter(limit=10, window_seconds=60)
 _daily_add_contact_limiter = SlidingWindowLimiter(limit=50, window_seconds=86400)
 
 
-def _count_owner_contacts(db: Session, owner_phone: str) -> int:
+def _count_mutual_contacts(db: Session, phone: str) -> int:
+    """Pending requests are left out on purpose: a row exists only if the target is
+    registered, so a limit that counted them would reveal who has an account."""
+    c1 = aliased(Contact)
+    c2 = aliased(Contact)
     return (
-        db.query(func.count(Contact.id))
-        .filter(Contact.owner_phone == owner_phone)
+        db.query(func.count(c1.id))
+        .join(c2, (c2.owner_phone == c1.contact_phone) & (c2.contact_phone == phone))
+        .filter(c1.owner_phone == phone)
         .scalar()
     ) or 0
 
@@ -59,7 +64,7 @@ def add_contact(
         return ContactActionResponse(message=_UNIFORM_ADD_MESSAGE)
 
     try:
-        existing_count = _count_owner_contacts(db, me)
+        existing_count = _count_mutual_contacts(db, me)
     except SQLAlchemyError:
         log.exception("contact_count_failed", extra={"event": "contact_count_failed", "user": phone_hash(me)})
         raise HTTPException(status_code=500, detail="Failed to add contact")
@@ -160,7 +165,7 @@ def accept_contact_request(
         )
         if incoming is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
-        if _count_owner_contacts(db, me) >= MAX_CONTACTS_PER_USER:
+        if _count_mutual_contacts(db, me) >= MAX_CONTACTS_PER_USER:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Contact limit reached")
 
         reciprocal = Contact(id=f"{me}:{phone}", owner_phone=me, contact_phone=phone)

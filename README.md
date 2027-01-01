@@ -103,7 +103,7 @@ instead.
 - **Contact management** (`/contacts/add`, `/contacts/`, `/contacts/requests`)
   - Both people must agree: adding someone sends a request, and messaging, keys and presence unlock only once it is accepted. Declining also blocks later requests from that number
   - Removing a contact removes it for both sides and deletes undelivered messages between them
-  - Enforces DB uniqueness (`uq_owner_contact`), non-self constraint (`ck_no_self_contact`), SQLite foreign keys (`PRAGMA foreign_keys=ON`), and a cap of `200` contacts per user
+  - Enforces DB uniqueness (`uq_owner_contact`), non-self constraint (`ck_no_self_contact`), SQLite foreign keys (`PRAGMA foreign_keys=ON`), and a limit of `200` accepted contacts, past which a user can't add or accept more (pending requests don't count, as that would reveal who is registered)
   - `/contacts/add` gives the same `202` reply for new, duplicate, unknown, blocked and own numbers, so it can't be used to look up who is registered
   - Rate-limited to 10 adds per minute and 50 per day per user
 - **Public key directory & settings (`/users/*`)**
@@ -136,7 +136,7 @@ instead.
 ### Frontend (`e2e-chat/frontend/`)
 - 2-panel chat UI (sidebar + thread, collapses under 760px) with warm paper-and-ink-brown styling and ink-wash SVG/image motifs
 - Content Security Policy `<meta>` tag in `index.html` (`default-src 'self'`, strict `connect-src`, `style-src`, `font-src`, `img-src`, `script-src`)
-- End-to-end encryption (`crypto.js`, `keystore.js`): non-extractable ECDH P-256 identity keys in per-account IndexedDB, HKDF-SHA256 root + per-epoch directional chain keys, AES-256-GCM encryption (`version | epoch | counter | iv | ciphertext+tag`), out-of-order skipped-key cache (cap 100) + replay protection, TOFU key-change blocking banner, 60-digit safety-number Verify dialog, and Reset keys control
+- End-to-end encryption (`crypto.js`, `keystore.js`): non-extractable ECDH P-256 identity keys in per-account IndexedDB, HKDF-SHA256 root + per-epoch directional chain keys, AES-256-GCM encryption (`version | epoch | counter | iv | ciphertext+tag`), out-of-order skipped-key cache (cap 100) + replay protection, TOFU key-change blocking banner, 60-digit safety-number Verify dialog, and Reset keys control (replaces this device's identity but keeps contacts' pinned keys, so a swapped key is still caught)
 - Reliable client delivery in `websocket.js`: client-generated `crypto.randomUUID()` `msg_id`, `pendingResend` buffer (max 100) re-sent on reconnect/token refresh, automatic `ack` emission on `message` frames, and at-least-once deduplication (`seenIds`, max 500)
 - Delivery & presence UI (`ui.js`, `style.css`): pending/sent/delivered ticks or "Not delivered", `"Online"` / `"Last seen"` / `"typing…"` (5s auto-clear, 3s throttled input), sidebar online dots, a `Presence: Contacts / Nobody` toggle, and an offline status when the connection drops
 - Contact requests, removals and key changes appear live; each chat keeps its own unsent draft and unread count (also shown in the tab title)
@@ -382,7 +382,7 @@ node .output/server/index.mjs
 - `textContent` (not `innerHTML`) and a strict CSP `<meta>` tag are used to mitigate XSS in the frontend.
 - `send_to_user()` delivers 1-on-1 strictly between verified contacts (`owner ↔ contact`), rejecting unauthorized recipients uniformly with `not_permitted`.
 - Sender identity on `/ws` is always derived from the verified access JWT, never from client-supplied fields.
-- Logs emit JSON lines with truncated keyed hashes (`phone_hash`) and never record raw phone numbers, OTPs, tokens, or message content.
+- Logs emit JSON lines with truncated keyed hashes (`phone_hash`) and never record raw phone numbers, OTPs, tokens, or message content. SQL error parameters are hidden, and phone numbers in Uvicorn's access log paths are replaced by the same hash; a reverse proxy in front needs its own redaction.
 - In production, set `ENV=prod`, supply a cryptographically random 32+ character `SECRET_KEY`, and configure `ALLOWED_ORIGINS` explicitly.
 
 ---

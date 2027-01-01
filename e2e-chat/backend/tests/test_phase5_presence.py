@@ -202,13 +202,14 @@ def test_contact_limit_200_enforced(client):
     db = database.SessionLocal()
     try:
         users = [User(phone_number=f"+15550000{i:03d}") for i in range(200)]
+        # Accepted contacts, so a row in each direction.
         contacts = [
-            Contact(
-                id=f"+1111111111:+15550000{i:03d}",
-                owner_phone="+1111111111",
-                contact_phone=f"+15550000{i:03d}",
-            )
+            Contact(id=f"{owner}:{contact}", owner_phone=owner, contact_phone=contact)
             for i in range(200)
+            for owner, contact in (
+                ("+1111111111", f"+15550000{i:03d}"),
+                (f"+15550000{i:03d}", "+1111111111"),
+            )
         ]
         db.add_all(users)
         db.flush()

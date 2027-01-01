@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from app.config import settings
@@ -30,6 +31,24 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
+_PHONE_IN_URL = re.compile(r"(?:\+|%2B)([1-9][0-9]{6,14})", re.IGNORECASE)
+
+
+class RedactPhonesFilter(logging.Filter):
+    """Uvicorn's access log records request paths, and some contain a phone number."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _PHONE_IN_URL.sub(lambda m: phone_hash("+" + m[1]), arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+_redact_phones = RedactPhonesFilter()
+
+
 def configure_logging(level: int = logging.INFO) -> logging.Logger:
     logger = logging.getLogger("chat")
     if not logger.handlers:
@@ -38,6 +57,7 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
         logger.addHandler(handler)
     logger.setLevel(level)
     logger.propagate = False
+    logging.getLogger("uvicorn.access").addFilter(_redact_phones)  # adding it twice is a no-op
     return logger
 
 

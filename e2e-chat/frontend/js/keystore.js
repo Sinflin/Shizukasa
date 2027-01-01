@@ -93,11 +93,29 @@ export function acceptPeerKeyReset(phone, peerRecord) {
   );
 }
 
-export function clearAllKeyStores(phone) {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.deleteDatabase(dbNameFor(phone));
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-    req.onblocked = () => resolve();
-  });
+// Forgets this device's identity and the sessions derived from it. Contacts' pinned
+// keys must survive: without them the next key the server hands out would be trusted
+// as if it were the first. They need comparing again, as safety numbers cover both keys.
+export function resetIdentity(phone) {
+  return openKeyStore(phone).then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(["identity", "sessions", "peers"], "readwrite");
+        tx.objectStore("identity").clear();
+        tx.objectStore("sessions").clear();
+        const peers = tx.objectStore("peers");
+        const req = peers.getAll();
+        req.onsuccess = () => {
+          for (const peer of req.result) peers.put({ ...peer, verified: false });
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error("IndexedDB transaction aborted"));
+        };
+      })
+  );
 }

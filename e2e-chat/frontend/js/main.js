@@ -37,7 +37,7 @@ import {
   getSession,
   saveSession,
   acceptPeerKeyReset,
-  clearAllKeyStores,
+  resetIdentity,
 } from "./keystore.js";
 import { createAuthRecovery, createPeerLocks, prepareStoredSession } from "./session.js";
 import { uploadPublicKey, fetchPeerKey, getMySettings, updateMySettings } from "./users.js";
@@ -733,7 +733,7 @@ if (resetKeysBtn) {
     const confirmed = await confirmAction({
       title: "Reset encryption keys?",
       message:
-        "Every contact will have to accept your new key, and messages already on their way to you can't be read. This can't be undone.",
+        "Every contact will have to accept your new key, and messages already on their way to you can't be read. You will also need to verify your contacts again. This can't be undone.",
       confirmLabel: "Reset keys",
     });
     if (!confirmed || getStoredPhoneNumber() !== myPhone) return;
@@ -748,13 +748,11 @@ if (resetKeysBtn) {
         verifyTarget = null;
         peerKeyCache.clear();
         blockedPeers.clear();
-        await clearAllKeyStores(myPhone);
+        await resetIdentity(myPhone);
         await ensureIdentity();
       });
       const active = getActiveUserId();
-      if (active) {
-        await withPeerLock(active, () => ensurePeerSession(active, { forceRefreshKey: true }));
-      }
+      if (active) await refreshActivePeerKey(active);
       showToast("Device encryption keys reset");
     } catch (err) {
       showToast(err.message || "Failed to reset keys");
